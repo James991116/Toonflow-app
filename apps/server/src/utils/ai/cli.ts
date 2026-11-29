@@ -97,11 +97,11 @@ function promptBlocks(body: WireBody, hasTools: boolean) {
     write(parts);
     text(`\n</${message.role}>\n`);
   }
-  text("</conversation>\n\n<system> 是你必须遵守的系统指令，<conversation> 是到目前为止的完整对话记录。请以助手身份继续完成下一步，直接输出内容，不要输出任何标签。");
-  if (hasTools) {
-    text(`需要操作时发起真实的工具调用：工具以 ${toolPrefix} 为前缀提供，指令中提到的工具 X 对应 ${toolPrefix}X。`
-      + "不要用文字描述或模仿记录里的 tool_call 标签；每次只调用一个工具，拿到结果后再决定下一步；不需要工具时直接回复用户。");
-  }
+  // 变量名带 Prompt 的文本是发给模型的提示词，多语言抽取会跳过。
+  const continuePrompt = "</conversation>\n\n<system> 是你必须遵守的系统指令，<conversation> 是到目前为止的完整对话记录。请以助手身份继续完成下一步，直接输出内容，不要输出任何标签。";
+  const toolPrompt = `需要操作时发起真实的工具调用：工具以 ${toolPrefix} 为前缀提供，指令中提到的工具 X 对应 ${toolPrefix}X。`
+    + "不要用文字描述或模仿记录里的 tool_call 标签；每次只调用一个工具，拿到结果后再决定下一步；不需要工具时直接回复用户。";
+  text(hasTools ? continuePrompt + toolPrompt : continuePrompt);
   return blocks;
 }
 
@@ -128,7 +128,9 @@ function bridgeUrl(runId: string) {
       }
       if (body.method === "tools/call") {
         await run.call(body.params?.name ?? "", body.params?.arguments ?? {});
-        return reply({ content: [{ type: "text", text: "调用已交由 Toonflow 执行" }], isError: true });
+        // 会话此时已被取消，这段回复只在取消未生效时才会被模型看到。
+        const handoffPrompt = "调用已交由 Toonflow 执行";
+        return reply({ content: [{ type: "text", text: handoffPrompt }], isError: true });
       }
       return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
     },
