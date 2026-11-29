@@ -10,25 +10,26 @@ import { readFile, stat } from "@toonflow/file";
 import { resolveWorkspacePath } from "@/utils/workspace/files";
 import { getReadableFileMimeType } from "@/lib/documentFormats";
 import { readDocument } from "@/utils/documents";
-import { getConfiguredProviders, getModelLimits, getModelReasoning, getProviderBaseUrl, providerSchema } from "@/utils/ai/provider";
+import { getConfiguredProviders, getModelLimits, getModelReasoning, getProviderBaseUrl, hasProviderEndpoint, providerSchema } from "@/utils/ai/provider";
+import { streamCli } from "@/utils/ai/cli";
 import { modelGateway, requireDirectModelAccess } from "@/utils/multiTenant/gateway";
 import { createBillingUsageTracker } from "@/utils/ai/billingUsage";
 
 export { fetchProviderModels } from "@/utils/ai/models";
-export { accountProviderSchema, getAccountProvider, getAccountToken, getConfiguredProviders, getModelLimits, getModelReasoning, providerSchema, reasoningEffortsSchema } from "@/utils/ai/provider";
+export { accountProviderSchema, getAccountProvider, getAccountToken, getConfiguredProviders, getModelLimits, getModelReasoning, hasProviderEndpoint, providerSchema, reasoningEffortsSchema } from "@/utils/ai/provider";
 
 export async function getConfiguredModel(providerId: string, modelId: string) {
   const execution = modelGateway.enabled() ? await modelGateway.resolve("text", providerId, modelId) : undefined;
   const resolved = execution?.upstream;
   const parsed = providerSchema.safeParse(resolved?.provider ?? getConfiguredProviders().find(item => item?.id === providerId));
-  if (!parsed.success) {
+  if (!parsed.success || !hasProviderEndpoint(parsed.data)) {
     const official = providerId.toLowerCase() === "toonflow";
     throw Object.assign(new Error(official ? "请先登录 Toonflow 账号并刷新供应商" : "请先在设置中配置模型供应商"), { status: official ? 401 : 400 });
   }
   const provider = parsed.data;
   const model = resolved?.model ?? provider.models.find(item => item.id === modelId);
   if (!model) throw Object.assign(new Error("所选模型不存在，请重新选择"), { status: 400 });
-  const baseUrl = getProviderBaseUrl(provider.apiUrl, provider.protocol);
+  const baseUrl = provider.protocol === "cli" ? "" : getProviderBaseUrl(provider.apiUrl, provider.protocol);
   const upstreamProviderId = execution?.route.providerId ?? providerId;
   const limits = getModelLimits(upstreamProviderId, model);
   return {
@@ -191,6 +192,15 @@ export function streamAi(
   references: Awaited<ReturnType<typeof readAiReferences>> = [],
 ) {
   const { provider, model: configuredModel, baseUrl } = configured;
+  const usageTracker = createBillingUsageTracker(provider.protocol);
+  if (provider.protocol === "cli") {
+    // CLI 不经 HTTP，没有可观测的上游请求；计费字段保持未提交状态。
+    return Object.assign(streamCli(configuredModel.id, context, signal, references), {
+      billingUsage: usageTracker.usage,
+      upstreamSubmitted: usageTracker.submitted,
+      upstreamRejected: usageTracker.rejected,
+    });
+  }
   const model: Model<typeof provider.protocol> = {
     id: configuredModel.id, name: configuredModel.label, provider: "toonflow", api: provider.protocol, baseUrl,
     reasoning: false, input: ["text", "image"],
@@ -198,7 +208,6 @@ export function streamAi(
     contextWindow: configuredModel.contextWindow,
     maxTokens: configuredModel.maxOutputTokens,
   };
-  const usageTracker = createBillingUsageTracker(provider.protocol);
   const files = createFileTransport({ ...provider, apiUrl: baseUrl }, {
     signal, ...(configured.route ? { fetch: usageTracker.fetch(globalThis.fetch) } : {}),
   });

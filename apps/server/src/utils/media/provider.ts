@@ -183,7 +183,7 @@ const terminalSchema = z.object({
   timeout: z.number().int().positive().optional(),
 });
 
-async function runTerminal(command: unknown, options: unknown, signal?: AbortSignal, cwd?: string) {
+export async function runTerminal(command: unknown, options: unknown, signal?: AbortSignal, cwd?: string) {
   const input = terminalSchema.safeParse({ ...(options && typeof options === "object" ? options : {}), command });
   if (!input.success) throw new Error("terminal 参数无效：command 须为首项非空的字符串数组，cwd、stdin 及 env 的值须为字符串，timeout 须为正整数毫秒");
   signal?.throwIfAborted();
