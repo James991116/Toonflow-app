@@ -82,7 +82,8 @@ export function getModelReasoning(providerId: string, model: z.infer<typeof prov
   const matches = builtinModels.filter(item => item.id === model.id);
   const base = matches.find(item => item.provider.toLowerCase() === providerId.toLowerCase() && item.api === protocol);
   const candidates = base ? [base] : matches;
-  const efforts = model.reasoningEfforts;
+  // cli 协议的档位由 dsh 决定；未显式声明时使用它公布的低、高、最高三档。
+  const efforts = model.reasoningEfforts ?? (protocol === "cli" ? { low: "low", high: "high", max: "max" } : undefined);
   const supported = candidates.map(item => item.reasoning ? getSupportedThinkingLevels(item) : []);
   const wireValue = (item: Model<KnownApi>, level: ThinkingLevel) => item.thinkingLevelMap?.[level] ?? (level === "off" ? undefined : level);
   // ACT: 中转站仅继承同 ID 模型共同支持且接口值一致的档位，不猜别名或取能力全集。

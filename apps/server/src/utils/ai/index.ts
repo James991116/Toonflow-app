@@ -29,7 +29,8 @@ export async function getConfiguredModel(providerId: string, modelId: string) {
   const provider = parsed.data;
   const model = resolved?.model ?? provider.models.find(item => item.id === modelId);
   if (!model) throw Object.assign(new Error("所选模型不存在，请重新选择"), { status: 400 });
-  const baseUrl = provider.protocol === "cli" ? "" : getProviderBaseUrl(provider.apiUrl, provider.protocol);
+  // cli 协议不经 HTTP；SDK 注册模型时要求非空地址，这里给出占位值。
+  const baseUrl = provider.protocol === "cli" ? "cli://local" : getProviderBaseUrl(provider.apiUrl, provider.protocol);
   const upstreamProviderId = execution?.route.providerId ?? providerId;
   const limits = getModelLimits(upstreamProviderId, model);
   return {
@@ -83,6 +84,7 @@ const aiApis = {
   "openai-completions": openAICompletionsApi(),
   "openai-responses": openAIResponsesApi(),
   "anthropic-messages": anthropicMessagesApi(),
+  cli: { streamSimple: streamCli },
 };
 
 export const aiReferenceSchema = z.discriminatedUnion("dataType", [
@@ -192,15 +194,6 @@ export function streamAi(
   references: Awaited<ReturnType<typeof readAiReferences>> = [],
 ) {
   const { provider, model: configuredModel, baseUrl } = configured;
-  const usageTracker = createBillingUsageTracker(provider.protocol);
-  if (provider.protocol === "cli") {
-    // CLI 不经 HTTP，没有可观测的上游请求；计费字段保持未提交状态。
-    return Object.assign(streamCli(configuredModel.id, context, signal, references), {
-      billingUsage: usageTracker.usage,
-      upstreamSubmitted: usageTracker.submitted,
-      upstreamRejected: usageTracker.rejected,
-    });
-  }
   const model: Model<typeof provider.protocol> = {
     id: configuredModel.id, name: configuredModel.label, provider: "toonflow", api: provider.protocol, baseUrl,
     reasoning: false, input: ["text", "image"],
@@ -208,6 +201,7 @@ export function streamAi(
     contextWindow: configuredModel.contextWindow,
     maxTokens: configuredModel.maxOutputTokens,
   };
+  const usageTracker = createBillingUsageTracker(provider.protocol);
   const files = createFileTransport({ ...provider, apiUrl: baseUrl }, {
     signal, ...(configured.route ? { fetch: usageTracker.fetch(globalThis.fetch) } : {}),
   });

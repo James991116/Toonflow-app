@@ -2,13 +2,12 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@/lib/modelReasoning";
 import { getConfiguredModel } from "@/utils/ai";
+import { streamCli } from "@/utils/ai/cli";
 import { currentIdentity } from "@/utils/multiTenant/context";
 import { t } from "@/lib/i18n";
 
 export async function getAgentModelConfiguration(providerId: string, modelId: string, thinkingLevel?: ThinkingLevel) {
   const configured = await getConfiguredModel(providerId, modelId);
-  // ACT: CLI 供应商目前只接入文本生成；Agent 依赖的工具调用转译完成后再放开。
-  if (configured.provider.protocol === "cli") throw Object.assign(new Error("CLI 供应商暂不支持 Agent 对话"), { status: 400 });
   const actor = currentIdentity();
   if (configured.execution && !actor) throw Object.assign(new Error("请先登录 Toonflow"), { status: 401 });
   // ACT: 旧版用 off 保存默认档位；模型未声明关闭能力时按默认处理，显式支持 off 的模型仍可关闭。
@@ -32,6 +31,7 @@ export async function createAgentModel(providerId: string, modelId: string, thin
   runtime.registerProvider(providerId, {
     api: provider.protocol,
     baseUrl,
+    ...(provider.protocol === "cli" ? { streamSimple: streamCli } : {}),
     // SDK 将配置头解析为命令或环境变量；转义后仅按用户填写的字面值发送。
     headers: provider.headers && Object.fromEntries(Object.entries(provider.headers).map(([name, value]) => [
       name, value.replace(/\$/g, () => "$$").replace(/^!/, "$!"),
@@ -56,7 +56,8 @@ export async function createAgentModel(providerId: string, modelId: string, thin
         return { auth: { headers: provider.headers }, source: "configured provider" };
       } } },
     });
-  } else await runtime.setRuntimeApiKey(providerId, provider.apiKey);
+  // SDK 发起请求前要求密钥非空；cli 协议不使用密钥，给出占位值。
+  } else await runtime.setRuntimeApiKey(providerId, provider.protocol === "cli" ? "cli" : provider.apiKey);
   const runtimeModel = runtime.getModel(providerId, model.id);
   if (!runtimeModel) throw Object.assign(new Error("模型运行时初始化失败"), { status: 503 });
   // ACT: 只关联本次运行的凭据快照；持久配置与版本仍由 SQL 管理，子 Agent 共用 runtime 时沿用同一快照。
