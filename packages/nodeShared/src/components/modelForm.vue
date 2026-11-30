@@ -18,6 +18,8 @@ const other = defineModel<Record<string, unknown>>({ required: true });
 const formState = computed(() => ({ rules: formCreate.copyRules(props.rules ?? []), key: Symbol() }));
 const formOptions = computed<Options>(() => ({
   form: { labelPosition: "top", size: "small", disabled: props.disabled },
+  // 表单显示在节点的设置弹层里，下拉须渲染在弹层内部，否则点选项会被当成点击弹层外部而关掉弹层。
+  global: { select: { props: { teleported: false } } },
   appendValue: false,
   submitBtn: false,
   resetBtn: false,
