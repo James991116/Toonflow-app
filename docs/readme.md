@@ -39,7 +39,7 @@
 - [多语言维护说明](../packages/i18n/readme.md)：字典抽取、动态文案、前后端接入和语言回退。
 - [多语言回归记录](../packages/i18n/regression.md)：已完成的检查与已知范围。
 - [MCP 接入说明](../packages/mcp/README.md)：外部客户端连接与工具能力。
-- [本地 ComfyUI 接入指南](./providers/readme.md)：导入供应商、工作流占位符、配置项、内置图生图和排错。
+- [本地 ComfyUI 接入指南](./providers/readme.md)：默认工作流与需要下载的模型、导入供应商、工作流占位符、配置项和排错。
 
 ## 目录约定
 
@@ -49,6 +49,7 @@ docs/
   development.md     开发与扩展指南
   readme/            各语言项目介绍
   providers/         自定义媒体供应商文件与接入指南
+    workflows/       供应商内置的默认 ComfyUI 工作流
   images/            标识、认证与社区图片
     screenshots/     产品截图
     sponsors/        赞助商图片
