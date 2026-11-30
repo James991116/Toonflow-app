@@ -239,6 +239,10 @@ https://github.com/user-attachments/assets/56d81114-7521-454c-9ec9-972567eddda9
 
 **支持哪些模型？** 内置 Seedance、Seedream、MiniMax、Wan 等，也能接第三方 API、本地大模型和 ComfyUI，详见[使用教程](https://qcn7xdsqgc4z.feishu.cn/docx/RXFqdgR2Xo0dXZxGfd0cZCGgnwf)。
 
+**怎么接本地 ComfyUI？** 导入 [`docs/providers/comfyuiLocal.ts`](./docs/providers/comfyuiLocal.ts) 这个自定义媒体供应商：把 ComfyUI 里跑通的工作流用「导出（API）」导出，将提示词、宽高、种子等换成 `{{prompt}}` 这类占位符后粘贴进配置，点「获取模型」即可在生成节点里切换模型文件和 LoRA。另内置 Qwen-Image-Edit 2511 图生图，支持图片全局提示词。步骤、占位符、配置项和排错见 [本地 ComfyUI 接入指南](./docs/providers/readme.md)。
+
+**能做静态漫画吗？** 能做单页大画幅漫画（一页一张完整的图，可加对话气泡）。接好本地 ComfyUI 后，跟 AI 助手说“我想做一本漫画”，内置的[单页漫画技能](./packages/skills/comic/SKILL.md)会带着你完成画风、角色定妆图、分页脚本、逐页出图和加气泡，角色跨页保持一致。不含多格分镜排版和导出长图、PDF。
+
 **支持哪些系统？** Windows、macOS、Linux、Android，以及 Docker 和服务器部署。
 
 <a id="languages"></a>
