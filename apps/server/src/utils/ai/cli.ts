@@ -25,7 +25,7 @@ type CliProcess = {
   release(): void;
   stop(): void;
 };
-type BridgeRun = { token: string; tools: Tool[]; call(name: string, input: Record<string, unknown>): Promise<void> };
+type BridgeRun = { token: string; tools: Tool[]; call(name: string, input: Record<string, unknown>): void };
 
 // 模型看到的工具名带 MCP 服务前缀；历史记录与说明使用同一写法，避免模型按旧名称调用。
 const toolPrefix = "mcp__toonflow__";
@@ -101,7 +101,7 @@ function promptBlocks(body: WireBody, hasTools: boolean) {
   // 变量名带 Prompt 的文本是发给模型的提示词，多语言抽取会跳过。
   const continuePrompt = "</conversation>\n\n<system> 是你必须遵守的系统指令，<conversation> 是到目前为止的完整对话记录。请以助手身份继续完成下一步，直接输出内容，不要输出任何标签。";
   const toolPrompt = `需要操作时发起真实的工具调用：工具以 ${toolPrefix} 为前缀提供，指令中提到的工具 X 对应 ${toolPrefix}X。`
-    + "不要用文字描述或模仿记录里的 tool_call 标签；每次只调用一个工具，拿到结果后再决定下一步；不需要工具时直接回复用户。";
+    + "不要用文字描述或模仿记录里的 tool_call 标签；互不依赖的操作可以在同一步里一起调用；不需要工具时直接回复用户。";
   text(hasTools ? continuePrompt + toolPrompt : continuePrompt);
   return blocks;
 }
@@ -128,10 +128,10 @@ function bridgeUrl(runId: string) {
         return reply({ tools: run.tools.map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters })) });
       }
       if (body.method === "tools/call") {
-        await run.call(body.params?.name ?? "", body.params?.arguments ?? {});
-        // 会话此时已被取消，这段回复只在取消未生效时才会被模型看到。
-        const handoffPrompt = "调用已交由 Toonflow 执行";
-        return reply({ content: [{ type: "text", text: handoffPrompt }], isError: true });
+        run.call(body.params?.name ?? "", body.params?.arguments ?? {});
+        // 立即回占位结果，让 dsh 接着发出同一步里的其余调用；收齐后会话即被取消，真实结果在下一次请求里提供。
+        const handoffPrompt = "调用已交由 Toonflow 执行，结果稍后提供";
+        return reply({ content: [{ type: "text", text: handoffPrompt }] });
       }
       return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
     },
@@ -275,7 +275,7 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
     const runId = randomUUID();
     let cli: CliProcess | undefined;
     let sessionId: string | undefined;
-    let releaseCall = () => {};
+    let quiet: ReturnType<typeof setTimeout> | undefined;
     const cancel = () => { if (cli && sessionId) cli.notify("session/cancel", { sessionId }); };
     try {
       // 与媒体供应商的 terminal 能力同一边界：只在本机单用户模式启动命令行。
@@ -295,18 +295,20 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
       cli = await acquire();
       signal?.throwIfAborted();
       if (!cli.images && blocks.some(block => block.type === "image")) fail("所选模型不支持图片输入，请移除图片或更换模型");
-      let toolCall: { name: string; input: Record<string, unknown> } | undefined;
-      let requestTool = () => {};
-      const toolRequested = new Promise<"tool">(resolve => { requestTool = () => resolve("tool"); });
-      let announceTool = () => {};
-      const toolAnnounced = new Promise<void>(resolve => { announceTool = resolve; });
-      const released = new Promise<void>(resolve => { releaseCall = resolve; });
+      const toolCalls: { name: string; input: Record<string, unknown> }[] = [];
+      let collect = () => {};
+      const toolsCollected = new Promise<"tool">(resolve => { collect = () => resolve("tool"); });
+      let announced = false;
+      let settled = false;
       const token = randomUUID();
       if (tools.length) {
-        runs.set(runId, { token, tools, async call(name, input) {
-          toolCall ??= { name, input };
-          requestTool();
-          await released;
+        runs.set(runId, { token, tools, call(name, input) {
+          if (settled) return;
+          toolCalls.push({ name, input });
+          // ACT: dsh 逐个执行同一步里的工具调用，也不通知“这一步发完了”；它收到占位结果后会立刻发出下一个，
+          // 因此 300 毫秒内没有新调用就视为收齐。窗口过短会漏掉后面的调用（模型下一轮会重新发起），过长则多耗一段已经开始的下一步请求。
+          clearTimeout(quiet);
+          quiet = setTimeout(collect, 300);
         } });
       }
       const open = (target: CliProcess) => target.request<{ sessionId: string; configOptions?: { id?: string; options?: { value?: string }[] }[] }>("session/new", {
@@ -331,13 +333,15 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
       }
       signal?.throwIfAborted();
       stream.push({ type: "start", partial: message });
-      let settled = false;
       // ACT: dsh 按步骤提交文本，不提供逐 token 增量，这里每段到达即整段输出。
       cli.updates.set(sessionId, update => {
         if (settled) return;
         const text = update.content?.type === "text" ? update.content.text : undefined;
         const contentIndex = message.content.length;
-        if (update.sessionUpdate === "agent_message_chunk" && text) {
+        // 第一个工具调用开始执行之后到达的正文属于下一步（建立在占位结果之上），不采用。
+        if (update.sessionUpdate === "tool_call") announced = true;
+        else if (announced) return;
+        else if (update.sessionUpdate === "agent_message_chunk" && text) {
           message.content.push({ type: "text", text });
           stream.push({ type: "text_start", contentIndex, partial: message });
           stream.push({ type: "text_delta", contentIndex, delta: text, partial: message });
@@ -350,22 +354,22 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
         } else if (update.sessionUpdate === "usage_update" && typeof update.used === "number") {
           // ACT: dsh 只报告上下文占用总量，不区分输入、输出与缓存；全部记为输入，供上下文用量估算使用。
           message.usage.input = message.usage.totalTokens = update.used;
-        } else if (update.sessionUpdate === "tool_call") announceTool();
+        }
       });
       signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
       const prompting = cli.request<{ stopReason?: string }>("session/prompt", { sessionId, prompt: blocks });
-      const outcome = await Promise.race([prompting, toolRequested]);
-      if (outcome === "tool") {
-        // 工具调用通知排在同一步的正文之后；等它到达再收尾，保证正文不丢。超时兜底，避免通知缺失时卡住。
-        await Promise.race([toolAnnounced, new Promise(resolve => setTimeout(resolve, 500))]);
+      const outcome = await Promise.race([prompting, toolsCollected]);
+      if (outcome === "tool" || toolCalls.length) {
         settled = true;
-        const contentIndex = message.content.length;
-        const call = { type: "toolCall" as const, id: `call_${randomUUID().replaceAll("-", "")}`, name: toolCall!.name, arguments: toolCall!.input };
-        message.content.push(call);
-        stream.push({ type: "toolcall_start", contentIndex, partial: message });
-        stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: message });
-        stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: message });
+        for (const item of toolCalls) {
+          const contentIndex = message.content.length;
+          const call = { type: "toolCall" as const, id: `call_${randomUUID().replaceAll("-", "")}`, name: item.name, arguments: item.input };
+          message.content.push(call);
+          stream.push({ type: "toolcall_start", contentIndex, partial: message });
+          stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: message });
+          stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: message });
+        }
         // ACT: 工具由 Toonflow 执行，这里结束本次会话；下一次请求带着工具结果重新发起。
         // dsh 的 MCP 调用有 60 秒超时且逐个执行，不适合挂起等待耗时工具；要保留原生工具历史时改为限时挂起并续接同一会话。
         cancel();
@@ -388,7 +392,7 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
     } finally {
       signal?.removeEventListener("abort", cancel);
       runs.delete(runId);
-      releaseCall();
+      clearTimeout(quiet);
       if (cli) {
         if (sessionId) {
           cli.updates.delete(sessionId);
