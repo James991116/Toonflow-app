@@ -9,6 +9,8 @@ import { isWithin, lockWorkspaceFiles, resolveWorkspacePath, writeWorkspaceFile 
 
 export function loadAgentSkills(cwd: string, scope?: SkillScope) {
   if (scope !== undefined && scope !== "workspace" && scope !== "global") throw new Error("技能范围无效");
+  // ACT: 额外只读技能根，用分号分隔挂载外部技能库；不参与 disabledSkills，也不支持写入。
+  const extraRoots = (process.env.TOONFLOW_SKILLS_EXTRA ?? "").split(";").map(item => item.trim()).filter(Boolean);
   const result = loadSkills({
     cwd,
     agentDir: join(cwd, ".agent"),
@@ -17,6 +19,7 @@ export function loadAgentSkills(cwd: string, scope?: SkillScope) {
     skillPaths: [
       ...(scope !== "global" ? [join(cwd, "skill")] : []),
       ...(scope !== "workspace" ? [join(dirname(conf.path), "skills")] : []),
+      ...(scope !== "workspace" ? extraRoots : []),
     ].filter(existsSync),
   });
   result.skills = result.skills.filter(skill => !isWithin(directory(), skill.filePath) || isEnabled(skill.name));
