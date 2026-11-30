@@ -23,6 +23,7 @@ type CliProcess = {
   notify(method: string, params: unknown): void;
   hold(): void;
   release(): void;
+  stop(): void;
 };
 type BridgeRun = { token: string; tools: Tool[]; call(name: string, input: Record<string, unknown>): Promise<void> };
 
@@ -140,6 +141,9 @@ function bridgeUrl(runId: string) {
 }
 
 const processes = new Map<string, Promise<CliProcess>>();
+const children = new Set<Bun.Subprocess>();
+// 宿主正常退出时结束仍在运行的 dsh；被强制结束时依靠标准输入关闭让它自行退出。
+process.once("exit", () => { for (const child of children) stopProcessTree(child); });
 
 // ACT: 每个“路由 + 模型”常驻一个 dsh acp 进程（冷启动约 10 秒），空闲十分钟后退出；图片能力由进程的默认模型决定。
 async function startProcess(key: string, provider: string, model: string, forget: () => void): Promise<CliProcess> {
@@ -163,6 +167,7 @@ async function startProcess(key: string, provider: string, model: string, forget
       cwd: workspace, stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true, detached: process.platform !== "win32",
     });
   } catch { fail("未找到 dsh 命令，请先安装 DeepSeek Harness 并确认它在 PATH 中"); }
+  children.add(child);
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const updates = new Map<string, (update: SessionUpdate) => void>();
   let nextId = 1;
@@ -179,6 +184,7 @@ async function startProcess(key: string, provider: string, model: string, forget
     closed = true;
     clearTimeout(idle);
     forget();
+    children.delete(child);
     // 关闭标准输入让服务自行收尾；仍未退出时按进程树结束。
     try { child.stdin.end(); } catch { /* 进程已退出 */ }
     setTimeout(() => stopProcessTree(child), 3000).unref();
@@ -200,7 +206,7 @@ async function startProcess(key: string, provider: string, model: string, forget
         const line = buffer.slice(0, end).trim();
         buffer = buffer.slice(end + 1);
         if (!line) continue;
-        let message: { id?: number; method?: string; result?: unknown; error?: { message?: string }; params?: { sessionId?: string; update?: SessionUpdate; options?: { optionId?: string; kind?: string }[] } };
+        let message: { id?: number; method?: string; result?: unknown; error?: { message?: string; data?: unknown }; params?: { sessionId?: string; update?: SessionUpdate; options?: { optionId?: string; kind?: string }[] } };
         try { message = JSON.parse(line); } catch { continue; }
         if (message.method === "session/update") updates.get(message.params?.sessionId ?? "")?.(message.params?.update ?? {});
         else if (message.method === "session/request_permission") {
@@ -212,7 +218,8 @@ async function startProcess(key: string, provider: string, model: string, forget
         } else if (message.id !== undefined) {
           const request = pending.get(message.id);
           pending.delete(message.id);
-          if (message.error) request?.reject(new Error(message.error.message || "CLI 请求失败"));
+          // dsh 的报错正文常常只有“Internal error”，真正的原因在 data 里。
+          if (message.error) request?.reject(new Error(`${message.error.message || "CLI 请求失败"}${message.error.data === undefined ? "" : `：${JSON.stringify(message.error.data).slice(0, 500)}`}`));
           else request?.resolve(message.result);
         }
       }
@@ -233,6 +240,7 @@ async function startProcess(key: string, provider: string, model: string, forget
       idle = setTimeout(stop, idleTimeout);
       idle.unref();
     },
+    stop,
   };
   const startup = setTimeout(stop, 60000);
   try {
@@ -279,8 +287,12 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
       signal?.throwIfAborted();
       // 模型 ID 可写成“dsh 路由/模型”；省略路由时使用已登录的 DeepSeek 账号。
       const separator = model.id.indexOf("/");
-      cli = await (separator > 0 ? getProcess(model.id.slice(0, separator), model.id.slice(separator + 1)) : getProcess("deepseek-account", model.id));
-      cli.hold();
+      const acquire = async () => {
+        const next = await (separator > 0 ? getProcess(model.id.slice(0, separator), model.id.slice(separator + 1)) : getProcess("deepseek-account", model.id));
+        next.hold();
+        return next;
+      };
+      cli = await acquire();
       signal?.throwIfAborted();
       if (!cli.images && blocks.some(block => block.type === "image")) fail("所选模型不支持图片输入，请移除图片或更换模型");
       let toolCall: { name: string; input: Record<string, unknown> } | undefined;
@@ -297,9 +309,19 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
           await released;
         } });
       }
-      const created = await cli.request<{ sessionId: string; configOptions?: { id?: string; options?: { value?: string }[] }[] }>("session/new", {
-        cwd: cli.workspace,
+      const open = (target: CliProcess) => target.request<{ sessionId: string; configOptions?: { id?: string; options?: { value?: string }[] }[] }>("session/new", {
+        cwd: target.workspace,
         mcpServers: tools.length ? [{ type: "http", name: "toonflow", url: bridgeUrl(runId), headers: [{ name: "Authorization", value: `Bearer ${token}` }] }] : [],
+      });
+      // ACT: dsh 进程偶尔会进入“创建带工具的会话必定失败”的状态，重启后恢复；这里重启并重试一次，仍失败则如实上报。
+      // 重启会中断同一进程上的其他请求，它们各自按普通错误处理。
+      const created = await open(cli).catch(async () => {
+        signal?.throwIfAborted();
+        cli!.release();
+        cli!.stop();
+        cli = await acquire();
+        signal?.throwIfAborted();
+        return open(cli);
       });
       sessionId = created.sessionId;
       // ACT: 只在 dsh 公布了对应档位时设置推理强度；未设置或档位不匹配时沿用 dsh 的默认值。
