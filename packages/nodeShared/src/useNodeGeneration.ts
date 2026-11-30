@@ -66,11 +66,33 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
       ...(tasks.length === 1 ? { task: taskStatus(tasks[0]!) } : tasks.length ? { tasks: tasks.map(taskStatus) } : {}) };
   };
 
+  // ACT: 仍在运行时等到状态变化再返回，最长 30 秒，避免模型每秒查询一次。
+  // 画布调用的服务端超时是 120 秒，后台页面的定时器还会被浏览器放慢，因此不再加长；任务更久时由模型再次调用继续等。
+  function waitForStatus(signal?: AbortSignal) {
+    if (!generating.value) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      const finish = () => {
+        stop();
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        lifetime.signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const stop = watch(generating, value => { if (!value) finish(); }, { flush: "sync" });
+      const timer = setTimeout(finish, 30000);
+      signal?.addEventListener("abort", finish, { once: true });
+      lifetime.signal.addEventListener("abort", finish, { once: true });
+    });
+  }
+
   nodeTools.register({
     name: "getGenerationStatus",
-    description: "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出和最近一次错误。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
+    description: "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出和最近一次错误。仍在运行时会等到状态变化再返回，最长约 30 秒，无需高频查询。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
     parameters: z.strictObject({}),
-    execute: getStatus,
+    async execute(_args, context) {
+      await waitForStatus(context.signal);
+      return getStatus();
+    },
   });
   nodeTools.register({
     name: "cancelGeneration",
