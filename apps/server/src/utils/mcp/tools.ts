@@ -43,11 +43,18 @@ async function resolveDirectory(directory?: string) {
   if (!directory || !isAbsolute(directory)) throw new Error("请在 target.directory 指定绝对工作目录，或先打开项目");
   const path = await realpath(directory);
   if (!(await stat(path)).isDirectory()) throw new Error("工作目录不是文件夹");
-  if (!getRuntimePlatform().local) {
-    const root = await realpath(resolve(dirname(conf.path), "workspaces"));
-    if (!isWithin(root, path)) throw new Error("服务器部署只能使用 data/workspaces 内的工作区");
+  const data = await realpath(dirname(conf.path));
+  const root = await realpath(resolve(data, "workspaces")).catch(() => undefined);
+  if (root && isWithin(root, path)) return path;
+  if (!getRuntimePlatform().local) throw new Error("服务器部署只能使用 data/workspaces 内的工作区");
+  // 外部 Agent 可能被提示词注入：本机也只放行已登记的项目，且不能触及保存凭证和插件的数据目录。
+  if (isWithin(data, path) || isWithin(path, data)) throw new Error("工作目录不能是 Toonflow 数据目录或包含它的目录");
+  const saved = (conf.get("settings", {}).stores as Record<string, { projectList?: { directory?: unknown }[] }> | undefined)?.["toonflow.projectList"]?.projectList ?? [];
+  const projects = [...saved.map(item => item.directory), ...listConnections().flatMap(({ state }) => [state.directory, ...state.projectList.map(item => item.directory)])];
+  for (const project of new Set(projects)) {
+    if (typeof project === "string" && isAbsolute(project) && isWithin(await realpath(project).catch(() => project), path)) return path;
   }
-  return path;
+  throw new Error("只能使用 Toonflow 项目列表中的工作目录，请先在 Toonflow 中打开该项目");
 }
 
 async function resolveTarget(target: z.infer<typeof targetSchema> = {}, requireDirectory = true, allowBackgroundCanvas = false) {
@@ -106,7 +113,7 @@ const uiSchemas = {
   openDocument: z.strictObject({ path: z.string().max(4096).optional(), canvasPath: z.string().max(4096).optional(), nodeId: z.string().max(256).optional(), handleId: z.string().max(256).optional() }),
   writeDocument: z.strictObject({ text: z.string().max(10_000_000), expectedText: z.string().max(10_000_000) }),
   getSettings: z.strictObject({}),
-  updateSettings: z.strictObject({ patch: z.record(z.string(), z.json()).refine(patch => !["mcp", "stores"].some(key => Object.hasOwn(patch, key)), "不能通过 MCP 修改连接凭证或项目列表") }),
+  updateSettings: z.strictObject({ patch: z.record(z.string(), z.json()).refine(patch => !["mcp", "stores", "desktopAutoUpdate", "desktopUpdateSource", "desktopUpdateCustomUrl", "agentSystemPrompt", "agentNodeTools"].some(key => Object.hasOwn(patch, key)), "不能通过 MCP 修改连接凭证、项目列表、更新源、系统提示词或节点工具权限") }),
 };
 const uiDescriptions: Record<keyof typeof uiSchemas, string> = {
   openProject: "在目标 Toonflow 页面打开已有工作目录，并等待工作区就绪；操作前获取 getAppState 的 connectionId。",
@@ -115,7 +122,7 @@ const uiDescriptions: Record<keyof typeof uiSchemas, string> = {
   openDocument: "打开工作区中的文档文件(path)，或画布中的文本节点(canvasPath、nodeId，可选handleId)。",
   writeDocument: "通过文档编辑器保存当前文档；expectedText 必须匹配当前内容，防止覆盖用户新输入。",
   getSettings: "读取页面当前设置，访问凭证脱敏。",
-  updateSettings: "合并保存指定顶层设置项，同时更新页面；不修改 mcp 凭证与 stores 项目列表，嵌套设置应先读取再合并。",
+  updateSettings: "合并保存指定顶层设置项，同时更新页面；不修改 mcp 凭证、stores 项目列表、桌面更新源、系统提示词与节点工具权限，嵌套设置应先读取再合并。",
 };
 
 export function redactSecrets(value: unknown): unknown {
