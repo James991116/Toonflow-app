@@ -234,6 +234,12 @@ interface ProviderDefinition<TRules extends readonly ProviderFormRule[] = readon
    * 提供此字段后可手动获取模型列表。
    */
   modelsUrl?: string;
+  /**
+   * 由供应商代码查询当前媒体模型，用于模型或 rules 选项须实时读取的服务，如 ComfyUI 已安装的模型文件。
+   * 返回项须含 id，省略的字段沿用同名已有模型；返回中出现的类型会整体替换该类型的已有模型。
+   * 结果须为 JSON 数据。提供此方法后可手动获取模型列表，并优先于 modelsUrl。
+   */
+  getModels?: (this: ProviderContext<ProviderConfig<TRules>>) => Promise<(Partial<ProviderModel> & { id: string })[]>;
   protocol?: "openai-completions" | "openai-responses" | "anthropic-messages";
   /** 厂商说明的 Markdown 内容。 */
   readme?: string;

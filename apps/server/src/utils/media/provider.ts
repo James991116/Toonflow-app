@@ -370,14 +370,14 @@ function parseProvider(source: string, accountLanguage = false) {
   const rules = providerRulesSchema.safeParse(value("rules") ?? []);
   if (!rules.success) invalid("供应商 rules 必须为表单配置对象数组");
   return { object, value, modelProperty: entries.get("models"), id: id as string, label, icon, version: version?.trim(), readme, modelsUrl: modelsUrl as string | undefined, rules: rules.data, models: models.data,
-    supportsPrice: entries.has("getPrice"), supportsBalance: entries.has("getBalance"), terminal: usesTerminal(module.program) };
+    supportsPrice: entries.has("getPrice"), supportsBalance: entries.has("getBalance"), supportsModels: entries.has("getModels"), terminal: usesTerminal(module.program) };
 }
 
 function metadata(fileName: string, source: string) {
-  const { id, label, icon, version, readme, modelsUrl, rules, models, supportsPrice, supportsBalance, terminal } = parseProvider(source);
+  const { id, label, icon, version, readme, modelsUrl, rules, models, supportsPrice, supportsBalance, supportsModels, terminal } = parseProvider(source);
   if (fileName !== `${id}.ts`) invalid("供应商 ID 与文件名不一致");
   return { fileName, id, label, icon, version, readme, modelsUrl, rules, models,
-    supportsPrice, supportsBalance, terminal, revision: createHash("sha256").update(source).digest("hex"), loadError: "" };
+    supportsPrice, supportsBalance, supportsModels, terminal, revision: createHash("sha256").update(source).digest("hex"), loadError: "" };
 }
 
 export function validateMediaProviderSource(source: string) {
@@ -572,14 +572,24 @@ export async function refreshMediaProviderModels(fileName: string, revision: str
   if (fileName.toLowerCase() === "toonflow.ts") invalid("Toonflow 供应商由账号与余额管理，请在账号页刷新");
   const provider = await getMediaProvider(fileName.slice(0, -3));
   if (revision !== provider.revision) invalid("供应商文件已被修改，请刷新页面后再获取", 409);
-  if (!provider.modelsUrl) invalid("供应商未配置 modelsUrl");
+  if (!provider.modelsUrl && !provider.supportsModels) invalid("供应商未配置 modelsUrl");
   const apiKey = getMediaProviderApiKey(provider.id);
-  const modelsUrl = new URL(provider.modelsUrl);
-  const response = await fetch(modelsUrl, {
-    headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-    signal: AbortSignal.timeout(30000), redirect: "error",
-  });
-  if (!response.ok) throw new Error(t`获取媒体模型列表失败（HTTP ${response.status}）`);
+  const modelsUrl = provider.supportsModels || !provider.modelsUrl ? undefined : new URL(provider.modelsUrl);
+  let payload: unknown;
+  if (modelsUrl) {
+    const response = await fetch(modelsUrl, {
+      headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+      signal: AbortSignal.timeout(30000), redirect: "error",
+    });
+    if (!response.ok) throw new Error(t`获取媒体模型列表失败（HTTP ${response.status}）`);
+    payload = await response.json();
+  } else {
+    const configs = conf.get("settings", {}).mediaProviderConfigs as Record<string, Record<string, unknown>> | undefined;
+    const runtime = await loadMediaProviderSource(provider.source, { ...configs?.[provider.id] }, AbortSignal.timeout(30000));
+    // ACT: 超时依赖 tool.fetch 携带的取消信号，不强制中断不发请求的等待；JSON 往返去掉 VM 上下文的原型和无法写回源码的值。
+    try { payload = { data: JSON.parse(JSON.stringify(await runtime.getModels!.call(runtime) ?? [])) }; }
+    catch (error) { throw new Error(runtime.tool.errorMessage(error) || "未获取到媒体模型，保留原有列表"); }
+  }
   const result = z.object({ data: z.array(mediaModelsSchema.element.partial({ label: true, type: true }).extend({
     modelInfo: z.object({
       mode: z.array(z.union([z.string().min(1), z.array(z.string().min(1))])).optional(),
@@ -592,9 +602,9 @@ export async function refreshMediaProviderModels(fileName: string, revision: str
       imageSizes: z.array(z.string().min(1)).optional(),
       imageRatios: z.array(z.string().min(1)).optional(),
     }).catchall(z.json()).optional(),
-  })).max(2000) }).parse(await response.json());
+  })).max(2000) }).parse(payload);
   if (!result.data.length) throw new Error("未获取到媒体模型，保留原有列表");
-  const requestedType = z.enum(["text", "image", "video", "audio"]).safeParse(modelsUrl.searchParams.get("type"));
+  const requestedType = z.enum(["text", "image", "video", "audio"]).safeParse(modelsUrl?.searchParams.get("type"));
   const models = result.data.map(({ modelInfo, ...model }) => {
     const id = model.id.trim();
     const previous = provider.models.find(item => item.id === id);
