@@ -10,11 +10,69 @@ import { detectLocale, msg, translate } from "@toonflow/i18n";
 const locale = detectLocale([Intl.DateTimeFormat().resolvedOptions().locale]);
 function t(strings: TemplateStringsArray, ...values: unknown[]) { return translate(msg(strings, ...values), undefined, locale); }
 
+type Schema = Record<string, unknown>;
+const isSchema = (value: unknown): value is Schema => !!value && typeof value === "object" && !Array.isArray(value);
+const matchesType = (type: string, value: unknown) => type === "null" ? value === null
+  : type === "integer" ? Number.isInteger(value) : typeof value === type;
+
+// ACT: DeepSeek Harness 只接受 type/oneOf/properties/required/additionalProperties/items/enum/const 与注解，
+// 任一工具不合规就整批拒绝。--simple-schema 时把输入 schema 转成该子集：内联 $ref（递归处放宽），
+// 去掉长度、格式、范围等约束，类型重叠的 anyOf 放宽为任意 JSON。被去掉的约束仍由 Toonflow 服务端 Zod 校验。
+function simplifySchema(root: Schema) {
+  const visit = (input: unknown, refs: string[]): Schema => {
+    if (!isSchema(input)) return {};
+    let node = input;
+    if (typeof node.$ref === "string") {
+      const ref = node.$ref;
+      const target = ref.startsWith("#") && !refs.includes(ref)
+        ? ref.slice(1).split("/").filter(Boolean).reduce<unknown>((value, key) => isSchema(value) ? value[key.replaceAll("~1", "/").replaceAll("~0", "~")] : undefined, root)
+        : undefined;
+      if (!isSchema(target)) return typeof node.description === "string" ? { description: node.description } : {};
+      const { $ref: _ref, ...rest } = node;
+      node = { ...target, ...rest };
+      refs = [...refs, ref];
+    }
+    const result: Schema = {};
+    for (const key of ["title", "description", "default"]) if (node[key] !== undefined) result[key] = node[key];
+    const branches = Array.isArray(node.anyOf ?? node.oneOf) ? (node.anyOf ?? node.oneOf) as unknown[]
+      : Array.isArray(node.type) ? node.type.map(type => ({ ...node, type })) : undefined;
+    if (branches) {
+      const variants = branches.map(item => visit(item, refs));
+      const types = variants.map(item => item.type);
+      // oneOf 要求恰好命中一项；只有分支类型互不重叠时才与原语义等价。
+      const disjoint = types.every(type => typeof type === "string") && new Set(types).size === types.length && !(types.includes("integer") && types.includes("number"));
+      if (disjoint) result.oneOf = variants;
+      return result;
+    }
+    const values = Array.isArray(node.enum) ? node.enum : node.const !== undefined ? [node.const] : [];
+    const type = typeof node.type === "string" ? node.type
+      : ["string", "number", "boolean"].find(item => values.length > 0 && values.every(value => typeof value === item));
+    if (!type) return result;
+    result.type = type;
+    if (type === "object") {
+      if (isSchema(node.properties)) {
+        const properties = Object.fromEntries(Object.entries(node.properties).map(([key, value]) => [key, visit(value, refs)]));
+        result.properties = properties;
+        if (Array.isArray(node.required)) result.required = node.required.filter(key => typeof key === "string" && Object.hasOwn(properties, key));
+      }
+      if (node.additionalProperties !== undefined) result.additionalProperties = node.additionalProperties !== false;
+    } else if (type === "array") {
+      if (isSchema(node.items)) result.items = visit(node.items, refs);
+    } else {
+      if (Array.isArray(node.enum) && node.enum.length > 0 && node.enum.every(value => matchesType(type, value))) result.enum = node.enum;
+      if (node.const !== undefined && matchesType(type, node.const)) result.const = node.const;
+    }
+    return result;
+  };
+  return visit(root, []);
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     url: { type: "string" },
     "token-env": { type: "string", default: "TOONFLOW_MCP_TOKEN" },
     runtime: { type: "string" },
+    "simple-schema": { type: "boolean" },
     help: { type: "boolean" },
   } });
   if (values.help) {
@@ -57,7 +115,11 @@ async function main() {
       capabilities: { tools: { listChanged: false }, ...(resources ? { resources: { subscribe: false, listChanged: false } } : {}) },
       instructions: client.getInstructions(),
     });
-    server.server.setRequestHandler("tools/list", (request, context) => client.listTools(request.params, { signal: context.mcpReq.signal, cacheMode: "refresh" }));
+    server.server.setRequestHandler("tools/list", async (request, context) => {
+      const result = await client.listTools(request.params, { signal: context.mcpReq.signal, cacheMode: "refresh" });
+      if (!values["simple-schema"]) return result;
+      return { ...result, tools: result.tools.map(tool => ({ ...tool, inputSchema: simplifySchema(tool.inputSchema) as typeof tool.inputSchema })) };
+    });
     server.server.setRequestHandler("tools/call", (request, context) => client.callTool(request.params, { signal: context.mcpReq.signal, timeout: 30 * 60_000 }));
     if (resources) {
       server.server.setRequestHandler("resources/list", (request, context) => client.listResources(request.params, { signal: context.mcpReq.signal, cacheMode: "refresh" }));
