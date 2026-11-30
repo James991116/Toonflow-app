@@ -594,7 +594,7 @@ function ratioParts(ratio: string) {
 export default {
   id: "comfyuiLocal",
   label: "本地 ComfyUI",
-  version: "2.0.12",
+  version: "2.0.13",
   readme: "## 本地 ComfyUI\n\n通过 HTTP 调用自己部署的 ComfyUI，无需 API Key。\n\n### 配置步骤\n1. 在 ComfyUI 中打开能正常出图的工作流，菜单选择「导出（API）」得到 JSON。\n2. 用文本编辑器打开 JSON，把需要由 Toonflow 填入的值改成占位符（带引号的字符串），例如 `\"text\": \"{{prompt}}\"`、`\"seed\": \"{{seed}}\"`。\n3. 把整份 JSON 粘贴到对应的「图片工作流」或「视频工作流」配置中保存。\n\n### 占位符\n- `{{prompt}}`：提示词（必填，可写在文本中间，如 `\"masterpiece, {{prompt}}\"`）\n- `{{negativePrompt}}`：负面提示词\n- `{{seed}}`：种子，节点设置为 -1 时每次随机\n- `{{width}}`、`{{height}}`：按所选尺寸/比例或分辨率/比例计算的宽高（图片取 64 的倍数，视频按「视频尺寸倍数」取整，MiniMax H3 等模型需设为 32）\n- `{{image1}}`、`{{image2}}`…：参考图，放在 LoadImage 节点的 `image` 输入；本次没提供的参考图会连同读取它的节点和对应连线一起移除\n- 视频额外支持 `{{firstFrame}}`、`{{lastFrame}}`（首尾帧）、`{{duration}}`（秒）、`{{fps}}`（配置的帧率）、`{{frames}}`（时长×帧率+1）\n\n整个值就是占位符时会按数字写入，因此宽高、种子、帧数可以直接写成 `\"{{width}}\"`。\n\n### 参考标记\n填写「参考标记格式」（如 `<Picture {n}>`）后，提示词里的 `{{ref N}}` 会换成第几张参考图对应的标记；指向文本参考的标记换成「参考 N」。留空则原样传递。\n\n### 在 Toonflow 里切换模型文件\n工作流里值为模型文件名的输入（UNet、CLIP、VAE、LoRA、Checkpoint 等）可以在生成节点的设置里直接切换，不用回 ComfyUI 改工作流。粘贴或更换工作流、在 ComfyUI 里安装了新模型之后，在「设置 → 媒体模型」里点本供应商的「获取模型」，下拉选项会按这台 ComfyUI 当前安装的文件刷新。LoRA 可以不选，也可以选多个：标准的 LoRA 加载节点（LoraLoader、LoraLoaderModelOnly）不选时会从工作流里跳过，多选时按所选顺序串联，强度都用工作流里这个节点的值；Pixaroma 的 LoRAs 节点按所选改写列表，原来就在列表里的保留各自强度，新选的强度为 1。采样器、步数等其他参数仍以工作流为准。\n\n### 全局提示词（图片工作流）\n配置里的「图片全局正面提示词」「图片全局负面提示词」会自动带到每一次图片工作流出图：正面的放在本次提示词前面，负面的放在节点里填的负面提示词前面。只作用于图片工作流（如 MOSS），不影响图生图和视频。\n\n### Qwen-Image-Edit 2511 图生图（内置）\n模型「Qwen-Image-Edit 2511 图生图」使用内置工作流，不用粘贴：Lightning 4 步 LoRA 固定开启，不开放模型文件和 LoRA 切换。需要 ComfyUI 里有 `qwen_image_edit_2511_fp8mixed.safetensors`、`qwen_2.5_vl_7b_fp8_scaled.safetensors`、`qwen_image_vae.safetensors` 和 `Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`。\n- 需要 1 到 3 张参考图（@ 角色、场景或要修改的原图），提示词里 @ 的参考图会写成「图1」「图2」「图3」。\n- 出图尺寸跟随第一张参考图（缩放到约 100 万像素），节点里的比例和尺寸不生效。加气泡、改局部时把原图放在第一张；要出新的单页，就把同比例的图放在第一张。\n- 会自动追加一句「参考图中已有的文字保持原样」，避免已有文字被擦掉；要改字时在提示词里明确写出。\n\n### 注意\n- 工作流没有写宽高、帧数占位符时，界面上选的尺寸、比例、分辨率和时长不会生效，以工作流里的固定值为准。\n- 结果只读取保存节点（如 SaveImage、视频合成节点）写到 output 目录的文件；有多个保存节点时可填写「输出节点 ID」只取其中一个。\n- 地址是 Toonflow 服务端能访问的地址；Toonflow 运行在 Docker 或另一台机器时不能填 127.0.0.1。\n- 在 Toonflow 中停止等待不会停止 ComfyUI 中已提交的任务。\n\n### 和本地 LM Studio 共用显卡\n- 「生成时临时卸载 LM Studio 模型」：提交前等 LM Studio 连续 3 秒没有进行中的请求，记下已加载的模型和上下文长度后执行 `lms unload --all`；生成结束后按原来的上下文长度加载回来。最多等 5 分钟，仍在使用就不卸载。生成期间和 AI 助手对话会让 LM Studio 按默认设置提前加载模型，生成结束后会换回原设置。需要桌面版 Toonflow，安装时会提示本供应商包含命令行调用。\n- 「生成后把 ComfyUI 模型移出显存」：任务结束后让 ComfyUI 把模型移到内存缓存，给语言模型腾出显存；下次生成从内存装回。\n\n### 和本地 Strata 共用显卡\n- 「生成前停掉 Strata」：提交前查 Strata 配置档的状态，在运行就执行 `strata runtime stop`，释放它占的显存和内存（约 20 GB 显存、55 GB 内存）。只停不重启：Strata 不会按请求自动加载，回到写作阶段时在 Strata 桌面程序里点启动（约 1 分钟）。\n- 让 AI 助手生成前，先把对话模型切到 LM Studio 的模型（最好开新对话）。如果对话模型就是 Strata，它在生成时被停掉，助手拿到结果后无法接着回复，但画面照样会生成出来。",
   rules: [
     {
@@ -646,7 +646,7 @@ export default {
       props: { min: 1, max: 1440, precision: 0 },
     },
     {
-      type: "switch", field: "unloadLmStudio", title: "生成时临时卸载 LM Studio 模型", value: true,
+      type: "switch", field: "unloadLmStudio", title: "生成时临时卸载 LM Studio 模型", value: false,
     },
     {
       type: "input", field: "lmsCommand", title: "lms 命令路径", value: "lms",
@@ -656,7 +656,7 @@ export default {
       type: "switch", field: "releaseComfyVram", title: "生成后把 ComfyUI 模型移出显存", value: true,
     },
     {
-      type: "switch", field: "stopStrata", title: "生成前停掉 Strata", value: true,
+      type: "switch", field: "stopStrata", title: "生成前停掉 Strata", value: false,
     },
     {
       type: "input", field: "strataCommand", title: "Strata 命令路径", value: "",
