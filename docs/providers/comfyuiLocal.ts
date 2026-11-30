@@ -77,6 +77,22 @@ const fixedRules: Record<string, unknown>[] = [
   { type: "inputNumber", field: "seed", title: "种子（-1 随机）", value: -1, props: { min: -1, precision: 0 } },
 ];
 const editRules = fixedRules.filter(rule => rule.field === "seed");
+// 默认图片工作流：配置里没粘贴图片工作流时使用。连线和参数取自 ComfyUI 官方模板「MOSS-Image：文本生图」
+// （25 步、CFG 2.5、er_sde/simple、开启跳层引导），去掉了模板里的提示词增强；模型文件名与官方模板提示下载的一致。
+// LoRA 节点留空表示默认不用，「获取模型」后可在生成节点里选，没选时这个节点会从工作流里跳过。
+const imageWorkflow = {
+  "1": { class_type: "UNETLoader", inputs: { unet_name: "moss_image_sft_int8_convrot.safetensors", weight_dtype: "default" } },
+  "2": { class_type: "CLIPLoader", inputs: { clip_name: "qwen3.5_9b_w4a8_gptq.safetensors", type: "moss_image", device: "default" } },
+  "3": { class_type: "VAELoader", inputs: { vae_name: "flux2-vae_small.safetensors" } },
+  "4": { class_type: "LoraLoaderModelOnly", inputs: { lora_name: "", strength_model: 1, model: ["1", 0] } },
+  "5": { class_type: "SkipLayerGuidanceDiTSimple", inputs: { double_layers: "", single_layers: "22", start_percent: 0, end_percent: 0.5, model: ["4", 0] } },
+  "6": { class_type: "CLIPTextEncode", inputs: { text: "{{prompt}}", clip: ["2", 0] } },
+  "7": { class_type: "CLIPTextEncode", inputs: { text: "{{negativePrompt}}", clip: ["2", 0] } },
+  "8": { class_type: "EmptyFlux2LatentImage", inputs: { width: "{{width}}", height: "{{height}}", batch_size: 1 } },
+  "9": { class_type: "KSampler", inputs: { seed: "{{seed}}", steps: 25, cfg: 2.5, sampler_name: "er_sde", scheduler: "simple", denoise: 1, model: ["5", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["8", 0] } },
+  "10": { class_type: "VAEDecode", inputs: { samples: ["9", 0], vae: ["3", 0] } },
+  "11": { class_type: "SaveImage", inputs: { filename_prefix: "toonflow_moss", images: ["10", 0] } },
+};
 // Qwen-Image-Edit 2511 图生图：Lightning 4 步 LoRA 固定开启，不开放模型文件和 LoRA 切换。
 // 出图尺寸跟随第一张参考图（缩放到约 100 万像素）；第 2、3 张参考图只作参考，没提供时连同读取节点一起移除。
 const editWorkflow = {
@@ -188,15 +204,16 @@ function modelFields(workflow: Record<string, unknown>) {
     return Object.entries(inputs).flatMap(([name, value]) => {
       const state = classType === "PixaromaLoraLoader" && name === "LoraLoaderState" ? loraState(value) : undefined;
       const file = typeof value === "string" && modelFilePattern.test(value);
-      if (!state && !file) return [];
       // LoRA 可以不选或选多个：标准加载节点按所选数量串联，Pixaroma 的列表式加载器改写它的列表。
-      const chain = file && name === "lora_name" && (classType === "LoraLoaderModelOnly" || classType === "LoraLoader");
+      // 标准加载节点的文件名留空表示默认不用 LoRA。
+      const chain = name === "lora_name" && (classType === "LoraLoaderModelOnly" || classType === "LoraLoader") && (file || value === "");
+      if (!state && !file && !chain) return [];
       return [{
         // 字段名由节点 id 与输入名组成，生成时据此写回；子图节点 id 里的冒号写作 Sub。
         field: `node${id.replace(/[^a-zA-Z0-9]+/g, "Sub")}${name.split(/[^a-zA-Z0-9]+/).filter(Boolean).map(part => part[0]!.toUpperCase() + part.slice(1)).join("")}`,
         id, name, classType, nodeTitle,
         kind: state ? "loraList" as const : chain ? "loraChain" as const : "file" as const,
-        value: state ? state.loras.filter(item => item.on).map(item => String(item.name)) : chain ? [value as string] : value as string,
+        value: state ? state.loras.filter(item => item.on).map(item => String(item.name)) : chain ? (file ? [value as string] : []) : value as string,
       }];
     });
   });
@@ -263,6 +280,23 @@ function applyModelFields(workflow: Record<string, unknown>, options: Record<str
       loras: names.map(name => ({ ...(state.loras.find(item => item.name === name) ?? { sm: 1, sc: 1, triggers: [] }), name, on: true })),
     });
   }
+  // 工作流里留空、本次也没选的 LoRA 加载节点直接跳过，空文件名过不了 ComfyUI 的校验。
+  for (const item of fields) {
+    if (item.kind === "loraChain" && !item.value.length && !(item.field in options)) applyLoraChain(workflow, item.id, []);
+  }
+}
+
+async function missingFiles(ctx: Context, workflow: Record<string, unknown>, signal: AbortSignal) {
+  // 提交被拒绝时才查一次：把工作流里每个模型文件和这台 ComfyUI 实际安装的文件对一遍，一次列全缺的文件。
+  const info: unknown = await (await send(ctx, "/object_info", { signal }, "读取 ComfyUI 节点定义")).json();
+  if (!isRecord(info)) return [];
+  return modelFields(workflow).flatMap(item => {
+    if (item.kind === "loraList") return [];
+    const choices = inputChoices(info, item.classType, item.name);
+    const names = Array.isArray(item.value) ? item.value : [item.value];
+    // 没有该节点或读不到可选文件时不判断，交给 ComfyUI 自己的报错。
+    return choices.length ? names.filter(name => !choices.includes(name)).map(name => `${name}（${item.nodeTitle} 的 ${item.name}）`) : [];
+  });
 }
 
 function inputChoices(info: Record<string, unknown>, classType: string, name: string) {
@@ -530,10 +564,16 @@ async function freeComfyVram(ctx: Context, signal: AbortSignal) {
   }, "释放 ComfyUI 显存").catch(() => undefined);
 }
 
+function workflowSource(config: Config, kind: WorkflowKind) {
+  if (kind === "edit") return JSON.stringify(editWorkflow);
+  if (kind === "video") return config.videoWorkflow;
+  // 没粘贴图片工作流时用内置的默认工作流。
+  return String(config.imageWorkflow ?? "").trim() ? config.imageWorkflow : JSON.stringify(imageWorkflow);
+}
+
 async function run(ctx: Context, kind: WorkflowKind, request: { prompt: string; other?: unknown }, sizes: Values,
   images: MediaInput[], firstFrame?: MediaInput, lastFrame?: MediaInput) {
-  const source = kind === "image" ? ctx.config.imageWorkflow : kind === "video" ? ctx.config.videoWorkflow : JSON.stringify(editWorkflow);
-  const workflow = parseWorkflow(source, kind);
+  const workflow = parseWorkflow(workflowSource(ctx.config, kind), kind);
   // 先写入所选的模型文件，再处理占位符；其余未声明的参数在这里被拒绝。
   const { negativePrompt: _negativePrompt, seed: _seed, ...options } = isRecord(request.other) ? request.other : {};
   if (kind === "edit" && Object.keys(options).length) throw new Error(`图生图不支持的参数：${Object.keys(options).join("、")}`);
@@ -572,7 +612,12 @@ async function run(ctx: Context, kind: WorkflowKind, request: { prompt: string; 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: fill(workflow, values), client_id: "toonflow" }),
         signal,
-      }, removed.length ? `提交工作流（未提供的${missing.map(inputLabel).join("、")}已从工作流移除）` : "提交工作流");
+      }, removed.length ? `提交工作流（未提供的${missing.map(inputLabel).join("、")}已从工作流移除）` : "提交工作流").catch(async (error: unknown) => {
+        // ComfyUI 的校验报错一次只说一个节点，缺模型文件时改成一次列全，并告诉用户去哪里补。
+        const files = signal.aborted ? [] : await missingFiles(ctx, workflow, signal).catch(() => []);
+        if (!files.length) throw error;
+        throw new Error(`这台 ComfyUI 里缺少模型文件：${files.join("、")}。请先下载并放进 ComfyUI 对应的 models 目录（清单和下载地址见供应商说明里的「需要先下载的模型」），在 ComfyUI 里把对应的官方模板跑通后再生成；已经装了别的版本时，在「设置 → 媒体模型」点本供应商的「获取模型」，再到生成节点的设置里改选。`);
+      });
       const result: unknown = await response.json();
       if (!isRecord(result) || typeof result.prompt_id !== "string") throw new Error("ComfyUI 未返回任务编号");
       const task: TaskData = kind === "edit" ? { promptId: result.prompt_id, mediaType: "image", kind } : { promptId: result.prompt_id, mediaType: kind };
@@ -594,8 +639,8 @@ function ratioParts(ratio: string) {
 export default {
   id: "comfyuiLocal",
   label: "本地 ComfyUI",
-  version: "2.0.13",
-  readme: "## 本地 ComfyUI\n\n通过 HTTP 调用自己部署的 ComfyUI，无需 API Key。\n\n### 配置步骤\n1. 在 ComfyUI 中打开能正常出图的工作流，菜单选择「导出（API）」得到 JSON。\n2. 用文本编辑器打开 JSON，把需要由 Toonflow 填入的值改成占位符（带引号的字符串），例如 `\"text\": \"{{prompt}}\"`、`\"seed\": \"{{seed}}\"`。\n3. 把整份 JSON 粘贴到对应的「图片工作流」或「视频工作流」配置中保存。\n\n### 占位符\n- `{{prompt}}`：提示词（必填，可写在文本中间，如 `\"masterpiece, {{prompt}}\"`）\n- `{{negativePrompt}}`：负面提示词\n- `{{seed}}`：种子，节点设置为 -1 时每次随机\n- `{{width}}`、`{{height}}`：按所选尺寸/比例或分辨率/比例计算的宽高（图片取 64 的倍数，视频按「视频尺寸倍数」取整，MiniMax H3 等模型需设为 32）\n- `{{image1}}`、`{{image2}}`…：参考图，放在 LoadImage 节点的 `image` 输入；本次没提供的参考图会连同读取它的节点和对应连线一起移除\n- 视频额外支持 `{{firstFrame}}`、`{{lastFrame}}`（首尾帧）、`{{duration}}`（秒）、`{{fps}}`（配置的帧率）、`{{frames}}`（时长×帧率+1）\n\n整个值就是占位符时会按数字写入，因此宽高、种子、帧数可以直接写成 `\"{{width}}\"`。\n\n### 参考标记\n填写「参考标记格式」（如 `<Picture {n}>`）后，提示词里的 `{{ref N}}` 会换成第几张参考图对应的标记；指向文本参考的标记换成「参考 N」。留空则原样传递。\n\n### 在 Toonflow 里切换模型文件\n工作流里值为模型文件名的输入（UNet、CLIP、VAE、LoRA、Checkpoint 等）可以在生成节点的设置里直接切换，不用回 ComfyUI 改工作流。粘贴或更换工作流、在 ComfyUI 里安装了新模型之后，在「设置 → 媒体模型」里点本供应商的「获取模型」，下拉选项会按这台 ComfyUI 当前安装的文件刷新。LoRA 可以不选，也可以选多个：标准的 LoRA 加载节点（LoraLoader、LoraLoaderModelOnly）不选时会从工作流里跳过，多选时按所选顺序串联，强度都用工作流里这个节点的值；Pixaroma 的 LoRAs 节点按所选改写列表，原来就在列表里的保留各自强度，新选的强度为 1。采样器、步数等其他参数仍以工作流为准。\n\n### 全局提示词（图片工作流）\n配置里的「图片全局正面提示词」「图片全局负面提示词」会自动带到每一次图片工作流出图：正面的放在本次提示词前面，负面的放在节点里填的负面提示词前面。只作用于图片工作流（如 MOSS），不影响图生图和视频。\n\n### Qwen-Image-Edit 2511 图生图（内置）\n模型「Qwen-Image-Edit 2511 图生图」使用内置工作流，不用粘贴：Lightning 4 步 LoRA 固定开启，不开放模型文件和 LoRA 切换。需要 ComfyUI 里有 `qwen_image_edit_2511_fp8mixed.safetensors`、`qwen_2.5_vl_7b_fp8_scaled.safetensors`、`qwen_image_vae.safetensors` 和 `Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`。\n- 需要 1 到 3 张参考图（@ 角色、场景或要修改的原图），提示词里 @ 的参考图会写成「图1」「图2」「图3」。\n- 出图尺寸跟随第一张参考图（缩放到约 100 万像素），节点里的比例和尺寸不生效。加气泡、改局部时把原图放在第一张；要出新的单页，就把同比例的图放在第一张。\n- 会自动追加一句「参考图中已有的文字保持原样」，避免已有文字被擦掉；要改字时在提示词里明确写出。\n\n### 注意\n- 工作流没有写宽高、帧数占位符时，界面上选的尺寸、比例、分辨率和时长不会生效，以工作流里的固定值为准。\n- 结果只读取保存节点（如 SaveImage、视频合成节点）写到 output 目录的文件；有多个保存节点时可填写「输出节点 ID」只取其中一个。\n- 地址是 Toonflow 服务端能访问的地址；Toonflow 运行在 Docker 或另一台机器时不能填 127.0.0.1。\n- 在 Toonflow 中停止等待不会停止 ComfyUI 中已提交的任务。\n\n### 和本地 LM Studio 共用显卡\n- 「生成时临时卸载 LM Studio 模型」：提交前等 LM Studio 连续 3 秒没有进行中的请求，记下已加载的模型和上下文长度后执行 `lms unload --all`；生成结束后按原来的上下文长度加载回来。最多等 5 分钟，仍在使用就不卸载。生成期间和 AI 助手对话会让 LM Studio 按默认设置提前加载模型，生成结束后会换回原设置。需要桌面版 Toonflow，安装时会提示本供应商包含命令行调用。\n- 「生成后把 ComfyUI 模型移出显存」：任务结束后让 ComfyUI 把模型移到内存缓存，给语言模型腾出显存；下次生成从内存装回。\n\n### 和本地 Strata 共用显卡\n- 「生成前停掉 Strata」：提交前查 Strata 配置档的状态，在运行就执行 `strata runtime stop`，释放它占的显存和内存（约 20 GB 显存、55 GB 内存）。只停不重启：Strata 不会按请求自动加载，回到写作阶段时在 Strata 桌面程序里点启动（约 1 分钟）。\n- 让 AI 助手生成前，先把对话模型切到 LM Studio 的模型（最好开新对话）。如果对话模型就是 Strata，它在生成时被停掉，助手拿到结果后无法接着回复，但画面照样会生成出来。",
+  version: "2.0.14",
+  readme: "## 本地 ComfyUI\n\n通过 HTTP 调用自己部署的 ComfyUI，无需 API Key。\n\n### 需要先下载的模型\n本供应商不会替你下载模型。生成前先在 ComfyUI 里把下面的模型装好并跑通，缺文件时生成会报错并列出缺的文件。最省事的办法是在 ComfyUI 的模板库里打开对应的官方模板，它会提示下载缺少的模型。\n\n**MOSS-Image 文生图（默认图片工作流，官方模板「MOSS-Image：文本生图」，共约 13 GB）**\n- `models/diffusion_models/moss_image_sft_int8_convrot.safetensors`（约 5.4 GB）\n- `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`（约 7.3 GB）\n- `models/vae/flux2-vae_small.safetensors`（约 0.25 GB）\n\n**Qwen-Image-Edit 2511 图生图（内置工作流，官方模板「Qwen Image Edit 2511 - 材质替换」，共约 31 GB）**\n- `models/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors`（约 20.5 GB）\n- `models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`（约 9.4 GB）\n- `models/vae/qwen_image_vae.safetensors`（约 0.25 GB）\n- `models/loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`（约 0.85 GB）\n\n装的是同一模型的其他版本（如 bf16）时，点「获取模型」后在生成节点的设置里改选即可。视频没有默认工作流，需要自己粘贴。\n\n### 使用自己的工作流\n1. 在 ComfyUI 中打开能正常出图的工作流，菜单选择「导出（API）」得到 JSON。\n2. 用文本编辑器打开 JSON，把需要由 Toonflow 填入的值改成占位符（带引号的字符串），例如 `\"text\": \"{{prompt}}\"`、`\"seed\": \"{{seed}}\"`。\n3. 把整份 JSON 粘贴到对应的「图片工作流」或「视频工作流」配置中保存。\n\n### 占位符\n- `{{prompt}}`：提示词（必填，可写在文本中间，如 `\"masterpiece, {{prompt}}\"`）\n- `{{negativePrompt}}`：负面提示词\n- `{{seed}}`：种子，节点设置为 -1 时每次随机\n- `{{width}}`、`{{height}}`：按所选尺寸/比例或分辨率/比例计算的宽高（图片取 64 的倍数，视频按「视频尺寸倍数」取整，MiniMax H3 等模型需设为 32）\n- `{{image1}}`、`{{image2}}`…：参考图，放在 LoadImage 节点的 `image` 输入；本次没提供的参考图会连同读取它的节点和对应连线一起移除\n- 视频额外支持 `{{firstFrame}}`、`{{lastFrame}}`（首尾帧）、`{{duration}}`（秒）、`{{fps}}`（配置的帧率）、`{{frames}}`（时长×帧率+1）\n\n整个值就是占位符时会按数字写入，因此宽高、种子、帧数可以直接写成 `\"{{width}}\"`。\n\n### 参考标记\n填写「参考标记格式」（如 `<Picture {n}>`）后，提示词里的 `{{ref N}}` 会换成第几张参考图对应的标记；指向文本参考的标记换成「参考 N」。留空则原样传递。\n\n### 在 Toonflow 里切换模型文件\n工作流里值为模型文件名的输入（UNet、CLIP、VAE、LoRA、Checkpoint 等）可以在生成节点的设置里直接切换，不用回 ComfyUI 改工作流。粘贴或更换工作流、在 ComfyUI 里安装了新模型之后，在「设置 → 媒体模型」里点本供应商的「获取模型」，下拉选项会按这台 ComfyUI 当前安装的文件刷新。LoRA 可以不选，也可以选多个：标准的 LoRA 加载节点（LoraLoader、LoraLoaderModelOnly）不选时会从工作流里跳过（工作流里把它的文件名留空，表示默认不用），多选时按所选顺序串联，强度都用工作流里这个节点的值；Pixaroma 的 LoRAs 节点按所选改写列表，原来就在列表里的保留各自强度，新选的强度为 1。采样器、步数等其他参数仍以工作流为准。\n\n### 全局提示词（图片工作流）\n配置里的「图片全局正面提示词」「图片全局负面提示词」会自动带到每一次图片工作流出图：正面的放在本次提示词前面，负面的放在节点里填的负面提示词前面。只作用于图片工作流，不影响图生图和视频。\n\n### Qwen-Image-Edit 2511 图生图（内置）\n模型「Qwen-Image-Edit 2511 图生图」使用内置工作流，不用粘贴：Lightning 4 步 LoRA 固定开启，不开放模型文件和 LoRA 切换。需要 ComfyUI 里有 `qwen_image_edit_2511_fp8mixed.safetensors`、`qwen_2.5_vl_7b_fp8_scaled.safetensors`、`qwen_image_vae.safetensors` 和 `Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`。\n- 需要 1 到 3 张参考图（@ 角色、场景或要修改的原图），提示词里 @ 的参考图会写成「图1」「图2」「图3」。\n- 出图尺寸跟随第一张参考图（缩放到约 100 万像素），节点里的比例和尺寸不生效。加气泡、改局部时把原图放在第一张；要出新的单页，就把同比例的图放在第一张。\n- 会自动追加一句「参考图中已有的文字保持原样」，避免已有文字被擦掉；要改字时在提示词里明确写出。\n\n### 注意\n- 工作流没有写宽高、帧数占位符时，界面上选的尺寸、比例、分辨率和时长不会生效，以工作流里的固定值为准。\n- 结果只读取保存节点（如 SaveImage、视频合成节点）写到 output 目录的文件；有多个保存节点时可填写「输出节点 ID」只取其中一个。\n- 地址是 Toonflow 服务端能访问的地址；Toonflow 运行在 Docker 或另一台机器时不能填 127.0.0.1。\n- 在 Toonflow 中停止等待不会停止 ComfyUI 中已提交的任务。\n\n### 和本地 LM Studio 共用显卡\n- 「生成时临时卸载 LM Studio 模型」：提交前等 LM Studio 连续 3 秒没有进行中的请求，记下已加载的模型和上下文长度后执行 `lms unload --all`；生成结束后按原来的上下文长度加载回来。最多等 5 分钟，仍在使用就不卸载。生成期间和 AI 助手对话会让 LM Studio 按默认设置提前加载模型，生成结束后会换回原设置。需要桌面版 Toonflow，安装时会提示本供应商包含命令行调用。\n- 「生成后把 ComfyUI 模型移出显存」：任务结束后让 ComfyUI 把模型移到内存缓存，给语言模型腾出显存；下次生成从内存装回。\n\n### 和本地 Strata 共用显卡\n- 「生成前停掉 Strata」：提交前查 Strata 配置档的状态，在运行就执行 `strata runtime stop`，释放它占的显存和内存（约 20 GB 显存、55 GB 内存）。只停不重启：Strata 不会按请求自动加载，回到写作阶段时在 Strata 桌面程序里点启动（约 1 分钟）。\n- 让 AI 助手生成前，先把对话模型切到 LM Studio 的模型（最好开新对话）。如果对话模型就是 Strata，它在生成时被停掉，助手拿到结果后无法接着回复，但画面照样会生成出来。",
   rules: [
     {
       type: "input", field: "baseUrl", title: "ComfyUI 地址", value: "http://127.0.0.1:8188",
@@ -603,7 +648,7 @@ export default {
     },
     {
       type: "input", field: "imageWorkflow", title: "图片工作流（API 格式 JSON）", value: "", required: false,
-      props: { type: "textarea", rows: 6, placeholder: "粘贴带 {{prompt}} 等占位符的 API 格式工作流" },
+      props: { type: "textarea", rows: 6, placeholder: "留空使用内置的 MOSS-Image 默认工作流；要用自己的工作流时粘贴带 {{prompt}} 等占位符的 API 格式 JSON" },
     },
     {
       type: "input", field: "imageOutputNode", title: "图片输出节点 ID（可选）", value: "", required: false,
@@ -670,7 +715,7 @@ export default {
   models: [
     {
       "id": "comfyuiImage",
-      "label": "Moss V6 生图（本地 ComfyUI）",
+      "label": "MOSS-Image 文生图（本地 ComfyUI）",
       "type": "image",
       "rules": [
         {
@@ -804,16 +849,14 @@ export default {
     }
   ],
   async getModels(this: Context) {
-    const kinds = (["image", "video"] as const).filter(kind => String((kind === "image" ? this.config.imageWorkflow : this.config.videoWorkflow) ?? "").trim());
-    if (!kinds.length) throw new Error("请先在供应商配置中粘贴图片或视频工作流，再获取模型");
+    // 图片有内置的默认工作流，总会返回；视频没粘贴工作流时不返回，原有模型保持不变。
+    const kinds = (["image", "video"] as const).filter(kind => kind === "image" || String(this.config.videoWorkflow ?? "").trim());
     const info: unknown = await (await send(this, "/object_info", { signal: this.signal }, "读取 ComfyUI 节点定义")).json();
     if (!isRecord(info)) throw new Error("ComfyUI 返回的节点定义无效");
-    // 没配置工作流的那一类不返回，原有模型保持不变。返回的类型会整体替换，所以返回图片模型时带上内置的图生图模型。
-    // 图生图按原工作流固定参数，只刷新种子表单，不开放模型文件和 LoRA。
-    const edit = kinds.includes("image") ? [{ id: "comfyuiEdit", rules: editRules }] : [];
-    return [...edit, ...kinds.map(kind => ({
+    // 返回的类型会整体替换，所以带上内置的图生图模型。图生图按原工作流固定参数，只刷新种子表单，不开放模型文件和 LoRA。
+    return [{ id: "comfyuiEdit", rules: editRules }, ...kinds.map(kind => ({
       id: kind === "image" ? "comfyuiImage" : "comfyuiVideo",
-      rules: [...fixedRules, ...modelFields(parseWorkflow(kind === "image" ? this.config.imageWorkflow : this.config.videoWorkflow, kind)).flatMap(item => {
+      rules: [...fixedRules, ...modelFields(parseWorkflow(workflowSource(this.config, kind), kind)).flatMap(item => {
         // 列表式加载器自身没有下拉，LoRA 文件列表取自标准加载节点。
         const choices = item.kind === "loraList" ? inputChoices(info, "LoraLoaderModelOnly", "lora_name") : inputChoices(info, item.classType, item.name);
         // 这台 ComfyUI 没有该节点或没有可选文件时不提供下拉，继续使用工作流里的原值。
