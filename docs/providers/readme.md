@@ -14,23 +14,25 @@
 | 自己的图片工作流 | 也可以换成你在 ComfyUI 里跑通的任意文生图工作流，尺寸、比例、提示词、种子由 Toonflow 填入。 |
 | 视频工作流 | 接入视频工作流，支持参考图、首尾帧、时长和分辨率。 |
 | 内置图生图 | 自带一套 Qwen-Image-Edit 2511 工作流，不用粘贴：换角色、换场景、加对话气泡。 |
+| 内置超分 | 自带一套 SeedVR2 工作流，不用粘贴：把一张图放大到两倍，适合作为出图的最后一步。 |
 | 在 Toonflow 里换模型 | 工作流里的 UNet、CLIP、VAE、Checkpoint、LoRA 可以在生成节点的设置里切换。 |
 | 全局提示词 | 给图片工作流设一段固定的正面、负面提示词，每次出图自动带上。 |
 
 ## 默认工作流和需要下载的模型
 
-供应商文件里内置了两套工作流，[workflows/](./workflows/) 目录下有它们的副本，内容一致：
+供应商文件里内置了三套工作流，[workflows/](./workflows/) 目录下有它们的副本，内容一致：
 
 | 工作流 | 文件 | 对应模型 | 来源 |
 | --- | --- | --- | --- |
 | MOSS-Image 文生图 | [mossImage.json](./workflows/mossImage.json) | `comfyuiImage`，没粘贴图片工作流时使用 | 连线和参数取自 ComfyUI 官方模板「MOSS-Image：文本生图」：25 步、CFG 2.5、er_sde / simple、开启跳层引导；去掉了模板里的提示词增强，加了一个默认不用的 LoRA 节点 |
 | Qwen-Image-Edit 2511 图生图 | [qwenImageEdit.json](./workflows/qwenImageEdit.json) | `comfyuiEdit`，固定使用 | 取自官方模板「Qwen Image Edit 2511 - 材质替换」，开启 Lightning 4 步 LoRA（4 步、CFG 1），支持 1 到 3 张参考图 |
+| SeedVR2 两倍超分 | [seedvr2Upscale.json](./workflows/seedvr2Upscale.json) | `comfyuiUpscale`，固定使用 | 用自定义节点 [ComfyUI-SeedVR2_VideoUpscaler](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) 放大单张图：短边放大到原图两倍、比例不变，7B fp8 模型，分块编解码，lab 校色，种子固定 |
 
 视频没有默认工作流，要用视频模型需要自己粘贴，见[使用自己的工作流](#使用自己的工作流)。
 
 ### 需要下载的模型
 
-文件名、目录和下载地址都来自上面两个官方模板。只用其中一个模型时，只下它那一组。
+前两组的文件名、目录和下载地址来自上面两个官方模板，SeedVR2 一组来自它的自定义节点。只用其中一个模型时，只下它那一组。
 
 **MOSS-Image 文生图，共约 13 GB**
 
@@ -48,6 +50,15 @@
 | [qwen_2.5_vl_7b_fp8_scaled.safetensors](https://huggingface.co/Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors) | `models/text_encoders` | 9.4 GB |
 | [qwen_image_vae.safetensors](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors) | `models/vae` | 0.25 GB |
 | [Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning/resolve/main/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors) | `models/loras` | 0.85 GB |
+
+**SeedVR2 两倍超分，共约 9 GB**
+
+先在 ComfyUI 里安装自定义节点 [ComfyUI-SeedVR2_VideoUpscaler](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler)。下面两个文件没有时，节点第一次运行会自己下载到 `models/SEEDVR2`，也可以手动下载：
+
+| 文件 | 放到 | 大小 |
+| --- | --- | --- |
+| [seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors](https://huggingface.co/AInVFX/SeedVR2_comfyUI/resolve/main/seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors) | `models/SEEDVR2` | 8.5 GB |
+| [ema_vae_fp16.safetensors](https://huggingface.co/numz/SeedVR2_comfyUI/resolve/main/ema_vae_fp16.safetensors) | `models/SEEDVR2` | 0.5 GB |
 
 `models/...` 是相对 ComfyUI 根目录的路径。
 

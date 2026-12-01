@@ -1,0 +1,9 @@
+{
+  "1": {"class_type":"LoadImage","inputs":{"image":"{{image1}}"}},
+  "2": {"class_type":"GetImageSize","inputs":{"image":["1",0]}},
+  "3": {"class_type":"ComfyMathExpression","inputs":{"expression":"min(a, b) * 2","values.a":["2",0],"values.b":["2",1]}},
+  "4": {"class_type":"SeedVR2LoadDiTModel","inputs":{"model":"seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors","device":"cuda:0","blocks_to_swap":0,"swap_io_components":false,"offload_device":"cpu","cache_model":false,"attention_mode":"sdpa"}},
+  "5": {"class_type":"SeedVR2LoadVAEModel","inputs":{"model":"ema_vae_fp16.safetensors","device":"cuda:0","encode_tiled":true,"encode_tile_size":1024,"encode_tile_overlap":128,"decode_tiled":true,"decode_tile_size":1024,"decode_tile_overlap":128,"tile_debug":"false","offload_device":"cpu","cache_model":false}},
+  "6": {"class_type":"SeedVR2VideoUpscaler","inputs":{"image":["1",0],"dit":["4",0],"vae":["5",0],"seed":42,"resolution":["3",1],"max_resolution":0,"batch_size":1,"uniform_batch_size":false,"color_correction":"lab","temporal_overlap":0,"prepend_frames":0,"input_noise_scale":0,"latent_noise_scale":0,"offload_device":"cpu","enable_debug":false}},
+  "7": {"class_type":"SaveImage","inputs":{"filename_prefix":"toonflow_seedvr2","images":["6",0]}}
+}

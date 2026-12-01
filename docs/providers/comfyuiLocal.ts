@@ -3,10 +3,11 @@ type MediaInput =
   | { type: "base64"; data: string; mimeType: string; name?: string }
   | { type: "binary"; data: Uint8Array; mimeType: string; name?: string };
 type MediaKind = "image" | "video";
-// edit 是内置的 Qwen-Image-Edit 图生图工作流，产出图片。
-type WorkflowKind = MediaKind | "edit";
+// edit 是内置的 Qwen-Image-Edit 图生图工作流，upscale 是内置的 SeedVR2 超分工作流，都产出图片。
+type BuiltinKind = "edit" | "upscale";
+type WorkflowKind = MediaKind | BuiltinKind;
 type MediaAsset = { mediaType: MediaKind; type: "binary"; data: Uint8Array; mimeType: string };
-type TaskData = { promptId: string; mediaType: MediaKind; kind?: "edit" };
+type TaskData = { promptId: string; mediaType: MediaKind; kind?: BuiltinKind };
 type Config = {
   baseUrl?: unknown;
   imageWorkflow?: unknown;
@@ -115,6 +116,17 @@ const editWorkflow = {
   "31": { class_type: "VAEDecode", inputs: { samples: ["30", 0], vae: ["3", 0] } },
   "32": { class_type: "SaveImage", inputs: { filename_prefix: "toonflow_qwen_edit", images: ["31", 0] } },
 };
+// SeedVR2 两倍超分：短边放大到原图的两倍，长边按比例跟随。参数沿用 SeedVR2 自定义节点的单图用法（7B fp8、分块编解码、lab 校色），
+// 种子固定，同一张图的结果可以复现。不开放模型文件切换。
+const upscaleWorkflow = {
+  "1": { class_type: "LoadImage", inputs: { image: "{{image1}}" } },
+  "2": { class_type: "GetImageSize", inputs: { image: ["1", 0] } },
+  "3": { class_type: "ComfyMathExpression", inputs: { expression: "min(a, b) * 2", "values.a": ["2", 0], "values.b": ["2", 1] } },
+  "4": { class_type: "SeedVR2LoadDiTModel", inputs: { model: "seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors", device: "cuda:0", blocks_to_swap: 0, swap_io_components: false, offload_device: "cpu", cache_model: false, attention_mode: "sdpa" } },
+  "5": { class_type: "SeedVR2LoadVAEModel", inputs: { model: "ema_vae_fp16.safetensors", device: "cuda:0", encode_tiled: true, encode_tile_size: 1024, encode_tile_overlap: 128, decode_tiled: true, decode_tile_size: 1024, decode_tile_overlap: 128, tile_debug: "false", offload_device: "cpu", cache_model: false } },
+  "6": { class_type: "SeedVR2VideoUpscaler", inputs: { image: ["1", 0], dit: ["4", 0], vae: ["5", 0], seed: 42, resolution: ["3", 1], max_resolution: 0, batch_size: 1, uniform_batch_size: false, color_correction: "lab", temporal_overlap: 0, prepend_frames: 0, input_noise_scale: 0, latent_noise_scale: 0, offload_device: "cpu", enable_debug: false } },
+  "7": { class_type: "SaveImage", inputs: { filename_prefix: "toonflow_seedvr2", images: ["6", 0] } },
+};
 // 编辑模型没有负面通道，文字只能靠正面指令保住，否则招牌、气泡里已有的字会被当成噪声擦掉。
 const editSuffix = "\n参考图中已有的文字、标签与 logo 保持原样（除非上面的指令明确要求改动），不要擦除或改写。";
 const mimeTypes: Record<string, string> = {
@@ -184,7 +196,7 @@ async function guarded<T>(ctx: Context, action: (signal: AbortSignal) => Promise
 }
 
 function parseWorkflow(source: unknown, kind: WorkflowKind) {
-  const label = kind === "image" ? "图片" : kind === "edit" ? "图生图" : "视频";
+  const label = { image: "图片", edit: "图生图", upscale: "超分", video: "视频" }[kind];
   if (typeof source !== "string" || !source.trim()) throw new Error(`请先在供应商配置中粘贴${label}工作流（API 格式）`);
   let workflow: unknown;
   try { workflow = JSON.parse(source); } catch { throw new Error(`${label}工作流不是有效的 JSON`); }
@@ -424,8 +436,8 @@ function executionError(messages: unknown) {
 }
 
 async function download(ctx: Context, task: TaskData, outputs: unknown, signal: AbortSignal): Promise<MediaAsset[]> {
-  // 内置图生图工作流只有一个保存节点，不读输出节点配置。
-  const outputNode = task.kind === "edit" ? "" : String((task.mediaType === "image" ? ctx.config.imageOutputNode : ctx.config.videoOutputNode) ?? "").trim();
+  // 内置的图生图、超分工作流只有一个保存节点，不读输出节点配置。
+  const outputNode = task.kind ? "" : String((task.mediaType === "image" ? ctx.config.imageOutputNode : ctx.config.videoOutputNode) ?? "").trim();
   if (!isRecord(outputs)) throw new Error("ComfyUI 未返回输出结果");
   if (outputNode && !(outputNode in outputs)) throw new Error(`输出节点 ${outputNode} 没有产生文件`);
   // 只取保存节点写入 output 目录的文件，预览节点的 temp 文件不算最终结果。
@@ -566,6 +578,7 @@ async function freeComfyVram(ctx: Context, signal: AbortSignal) {
 
 function workflowSource(config: Config, kind: WorkflowKind) {
   if (kind === "edit") return JSON.stringify(editWorkflow);
+  if (kind === "upscale") return JSON.stringify(upscaleWorkflow);
   if (kind === "video") return config.videoWorkflow;
   // 没粘贴图片工作流时用内置的默认工作流。
   return String(config.imageWorkflow ?? "").trim() ? config.imageWorkflow : JSON.stringify(imageWorkflow);
@@ -576,20 +589,26 @@ async function run(ctx: Context, kind: WorkflowKind, request: { prompt: string; 
   const workflow = parseWorkflow(workflowSource(ctx.config, kind), kind);
   // 先写入所选的模型文件，再处理占位符；其余未声明的参数在这里被拒绝。
   const { negativePrompt: _negativePrompt, seed: _seed, ...options } = isRecord(request.other) ? request.other : {};
-  if (kind === "edit" && Object.keys(options).length) throw new Error(`图生图不支持的参数：${Object.keys(options).join("、")}`);
+  if ((kind === "edit" || kind === "upscale") && Object.keys(options).length) {
+    throw new Error(`${kind === "edit" ? "图生图" : "超分"}不支持的参数：${Object.keys(options).join("、")}`);
+  }
   applyModelFields(workflow, options);
   const found = placeholders(workflow);
-  // ACT: Qwen-Image-Edit 的文本编码器把参考图依次标成 Picture 1、2、3，中文提示词里写「图1」同样能识别。
-  const refFormat = kind === "image" ? ctx.config.imageRefFormat : kind === "video" ? ctx.config.videoRefFormat : "图{n}";
-  let prompt = convertRefs(request.prompt, refFormat, images.length);
-  let globalNegative = "";
-  if (kind === "image") {
-    // 全局提示词只用于图片工作流（MOSS），正面的放在本次提示词前面。
-    prompt = [globalText(ctx.config.globalPositivePrompt, "全局正面提示词"), prompt].filter(Boolean).join("\n");
-    globalNegative = globalText(ctx.config.globalNegativePrompt, "全局负面提示词");
+  let values: Values = { ...sizes };
+  // 超分只放大参考图，提示词不进工作流。
+  if (kind !== "upscale") {
+    // ACT: Qwen-Image-Edit 的文本编码器把参考图依次标成 Picture 1、2、3，中文提示词里写「图1」同样能识别。
+    const refFormat = kind === "image" ? ctx.config.imageRefFormat : kind === "video" ? ctx.config.videoRefFormat : "图{n}";
+    let prompt = convertRefs(request.prompt, refFormat, images.length);
+    let globalNegative = "";
+    if (kind === "image") {
+      // 全局提示词只用于图片工作流（MOSS），正面的放在本次提示词前面。
+      prompt = [globalText(ctx.config.globalPositivePrompt, "全局正面提示词"), prompt].filter(Boolean).join("\n");
+      globalNegative = globalText(ctx.config.globalNegativePrompt, "全局负面提示词");
+    }
+    if (kind === "edit") prompt += editSuffix;
+    values = { ...promptValues(found, prompt, request.other, globalNegative), ...sizes };
   }
-  if (kind === "edit") prompt += editSuffix;
-  const values: Values = { ...promptValues(found, prompt, request.other, globalNegative), ...sizes };
   const inputs = mediaInputs(found, images, firstFrame, lastFrame);
   const missing = [...found].filter(name => !(name in values) && !(name in inputs));
   const unknown = missing.find(name => !/^(image\d+|firstFrame|lastFrame)$/.test(name));
@@ -620,7 +639,7 @@ async function run(ctx: Context, kind: WorkflowKind, request: { prompt: string; 
       });
       const result: unknown = await response.json();
       if (!isRecord(result) || typeof result.prompt_id !== "string") throw new Error("ComfyUI 未返回任务编号");
-      const task: TaskData = kind === "edit" ? { promptId: result.prompt_id, mediaType: "image", kind } : { promptId: result.prompt_id, mediaType: kind };
+      const task: TaskData = kind === "edit" || kind === "upscale" ? { promptId: result.prompt_id, mediaType: "image", kind } : { promptId: result.prompt_id, mediaType: kind };
       await ctx.saveTaskData?.(task);
       return await waitAndRelease(ctx, task, signal);
     } finally {
@@ -639,8 +658,8 @@ function ratioParts(ratio: string) {
 export default {
   id: "comfyuiLocal",
   label: "本地 ComfyUI",
-  version: "2.0.14",
-  readme: "## 本地 ComfyUI\n\n通过 HTTP 调用自己部署的 ComfyUI，无需 API Key。\n\n### 需要先下载的模型\n本供应商不会替你下载模型。生成前先在 ComfyUI 里把下面的模型装好并跑通，缺文件时生成会报错并列出缺的文件。最省事的办法是在 ComfyUI 的模板库里打开对应的官方模板，它会提示下载缺少的模型。\n\n**MOSS-Image 文生图（默认图片工作流，官方模板「MOSS-Image：文本生图」，共约 13 GB）**\n- `models/diffusion_models/moss_image_sft_int8_convrot.safetensors`（约 5.4 GB）\n- `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`（约 7.3 GB）\n- `models/vae/flux2-vae_small.safetensors`（约 0.25 GB）\n\n**Qwen-Image-Edit 2511 图生图（内置工作流，官方模板「Qwen Image Edit 2511 - 材质替换」，共约 31 GB）**\n- `models/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors`（约 20.5 GB）\n- `models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`（约 9.4 GB）\n- `models/vae/qwen_image_vae.safetensors`（约 0.25 GB）\n- `models/loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`（约 0.85 GB）\n\n装的是同一模型的其他版本（如 bf16）时，点「获取模型」后在生成节点的设置里改选即可。视频没有默认工作流，需要自己粘贴。\n\n### 使用自己的工作流\n1. 在 ComfyUI 中打开能正常出图的工作流，菜单选择「导出（API）」得到 JSON。\n2. 用文本编辑器打开 JSON，把需要由 Toonflow 填入的值改成占位符（带引号的字符串），例如 `\"text\": \"{{prompt}}\"`、`\"seed\": \"{{seed}}\"`。\n3. 把整份 JSON 粘贴到对应的「图片工作流」或「视频工作流」配置中保存。\n\n### 占位符\n- `{{prompt}}`：提示词（必填，可写在文本中间，如 `\"masterpiece, {{prompt}}\"`）\n- `{{negativePrompt}}`：负面提示词\n- `{{seed}}`：种子，节点设置为 -1 时每次随机\n- `{{width}}`、`{{height}}`：按所选尺寸/比例或分辨率/比例计算的宽高（图片取 64 的倍数，视频按「视频尺寸倍数」取整，MiniMax H3 等模型需设为 32）\n- `{{image1}}`、`{{image2}}`…：参考图，放在 LoadImage 节点的 `image` 输入；本次没提供的参考图会连同读取它的节点和对应连线一起移除\n- 视频额外支持 `{{firstFrame}}`、`{{lastFrame}}`（首尾帧）、`{{duration}}`（秒）、`{{fps}}`（配置的帧率）、`{{frames}}`（时长×帧率+1）\n\n整个值就是占位符时会按数字写入，因此宽高、种子、帧数可以直接写成 `\"{{width}}\"`。\n\n### 参考标记\n填写「参考标记格式」（如 `<Picture {n}>`）后，提示词里的 `{{ref N}}` 会换成第几张参考图对应的标记；指向文本参考的标记换成「参考 N」。留空则原样传递。\n\n### 在 Toonflow 里切换模型文件\n工作流里值为模型文件名的输入（UNet、CLIP、VAE、LoRA、Checkpoint 等）可以在生成节点的设置里直接切换，不用回 ComfyUI 改工作流。粘贴或更换工作流、在 ComfyUI 里安装了新模型之后，在「设置 → 媒体模型」里点本供应商的「获取模型」，下拉选项会按这台 ComfyUI 当前安装的文件刷新。LoRA 可以不选，也可以选多个：标准的 LoRA 加载节点（LoraLoader、LoraLoaderModelOnly）不选时会从工作流里跳过（工作流里把它的文件名留空，表示默认不用），多选时按所选顺序串联，强度都用工作流里这个节点的值；Pixaroma 的 LoRAs 节点按所选改写列表，原来就在列表里的保留各自强度，新选的强度为 1。采样器、步数等其他参数仍以工作流为准。\n\n### 全局提示词（图片工作流）\n配置里的「图片全局正面提示词」「图片全局负面提示词」会自动带到每一次图片工作流出图：正面的放在本次提示词前面，负面的放在节点里填的负面提示词前面。只作用于图片工作流，不影响图生图和视频。\n\n### Qwen-Image-Edit 2511 图生图（内置）\n模型「Qwen-Image-Edit 2511 图生图」使用内置工作流，不用粘贴：Lightning 4 步 LoRA 固定开启，不开放模型文件和 LoRA 切换。需要 ComfyUI 里有 `qwen_image_edit_2511_fp8mixed.safetensors`、`qwen_2.5_vl_7b_fp8_scaled.safetensors`、`qwen_image_vae.safetensors` 和 `Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`。\n- 需要 1 到 3 张参考图（@ 角色、场景或要修改的原图），提示词里 @ 的参考图会写成「图1」「图2」「图3」。\n- 出图尺寸跟随第一张参考图（缩放到约 100 万像素），节点里的比例和尺寸不生效。加气泡、改局部时把原图放在第一张；要出新的单页，就把同比例的图放在第一张。\n- 会自动追加一句「参考图中已有的文字保持原样」，避免已有文字被擦掉；要改字时在提示词里明确写出。\n\n### 注意\n- 工作流没有写宽高、帧数占位符时，界面上选的尺寸、比例、分辨率和时长不会生效，以工作流里的固定值为准。\n- 结果只读取保存节点（如 SaveImage、视频合成节点）写到 output 目录的文件；有多个保存节点时可填写「输出节点 ID」只取其中一个。\n- 地址是 Toonflow 服务端能访问的地址；Toonflow 运行在 Docker 或另一台机器时不能填 127.0.0.1。\n- 在 Toonflow 中停止等待不会停止 ComfyUI 中已提交的任务。\n\n### 和本地 LM Studio 共用显卡\n- 「生成时临时卸载 LM Studio 模型」：提交前等 LM Studio 连续 3 秒没有进行中的请求，记下已加载的模型和上下文长度后执行 `lms unload --all`；生成结束后按原来的上下文长度加载回来。最多等 5 分钟，仍在使用就不卸载。生成期间和 AI 助手对话会让 LM Studio 按默认设置提前加载模型，生成结束后会换回原设置。需要桌面版 Toonflow，安装时会提示本供应商包含命令行调用。\n- 「生成后把 ComfyUI 模型移出显存」：任务结束后让 ComfyUI 把模型移到内存缓存，给语言模型腾出显存；下次生成从内存装回。\n\n### 和本地 Strata 共用显卡\n- 「生成前停掉 Strata」：提交前查 Strata 配置档的状态，在运行就执行 `strata runtime stop`，释放它占的显存和内存（约 20 GB 显存、55 GB 内存）。只停不重启：Strata 不会按请求自动加载，回到写作阶段时在 Strata 桌面程序里点启动（约 1 分钟）。\n- 让 AI 助手生成前，先把对话模型切到 LM Studio 的模型（最好开新对话）。如果对话模型就是 Strata，它在生成时被停掉，助手拿到结果后无法接着回复，但画面照样会生成出来。",
+  version: "2.0.15",
+  readme: "## 本地 ComfyUI\n\n通过 HTTP 调用自己部署的 ComfyUI，无需 API Key。\n\n### 需要先下载的模型\n本供应商不会替你下载模型。生成前先在 ComfyUI 里把下面的模型装好并跑通，缺文件时生成会报错并列出缺的文件。最省事的办法是在 ComfyUI 的模板库里打开对应的官方模板，它会提示下载缺少的模型。\n\n**MOSS-Image 文生图（默认图片工作流，官方模板「MOSS-Image：文本生图」，共约 13 GB）**\n- `models/diffusion_models/moss_image_sft_int8_convrot.safetensors`（约 5.4 GB）\n- `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`（约 7.3 GB）\n- `models/vae/flux2-vae_small.safetensors`（约 0.25 GB）\n\n**Qwen-Image-Edit 2511 图生图（内置工作流，官方模板「Qwen Image Edit 2511 - 材质替换」，共约 31 GB）**\n- `models/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors`（约 20.5 GB）\n- `models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`（约 9.4 GB）\n- `models/vae/qwen_image_vae.safetensors`（约 0.25 GB）\n- `models/loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`（约 0.85 GB）\n\n**SeedVR2 两倍超分（内置工作流，需要先安装自定义节点 ComfyUI-SeedVR2_VideoUpscaler，共约 9 GB）**\n- `models/SEEDVR2/seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors`（约 8.5 GB）\n- `models/SEEDVR2/ema_vae_fp16.safetensors`（约 0.5 GB）\n\n这两个文件没有时，SeedVR2 节点第一次运行会自己下载。\n\n装的是同一模型的其他版本（如 bf16）时，点「获取模型」后在生成节点的设置里改选即可。视频没有默认工作流，需要自己粘贴。\n\n### 使用自己的工作流\n1. 在 ComfyUI 中打开能正常出图的工作流，菜单选择「导出（API）」得到 JSON。\n2. 用文本编辑器打开 JSON，把需要由 Toonflow 填入的值改成占位符（带引号的字符串），例如 `\"text\": \"{{prompt}}\"`、`\"seed\": \"{{seed}}\"`。\n3. 把整份 JSON 粘贴到对应的「图片工作流」或「视频工作流」配置中保存。\n\n### 占位符\n- `{{prompt}}`：提示词（必填，可写在文本中间，如 `\"masterpiece, {{prompt}}\"`）\n- `{{negativePrompt}}`：负面提示词\n- `{{seed}}`：种子，节点设置为 -1 时每次随机\n- `{{width}}`、`{{height}}`：按所选尺寸/比例或分辨率/比例计算的宽高（图片取 64 的倍数，视频按「视频尺寸倍数」取整，MiniMax H3 等模型需设为 32）\n- `{{image1}}`、`{{image2}}`…：参考图，放在 LoadImage 节点的 `image` 输入；本次没提供的参考图会连同读取它的节点和对应连线一起移除\n- 视频额外支持 `{{firstFrame}}`、`{{lastFrame}}`（首尾帧）、`{{duration}}`（秒）、`{{fps}}`（配置的帧率）、`{{frames}}`（时长×帧率+1）\n\n整个值就是占位符时会按数字写入，因此宽高、种子、帧数可以直接写成 `\"{{width}}\"`。\n\n### 参考标记\n填写「参考标记格式」（如 `<Picture {n}>`）后，提示词里的 `{{ref N}}` 会换成第几张参考图对应的标记；指向文本参考的标记换成「参考 N」。留空则原样传递。\n\n### 在 Toonflow 里切换模型文件\n工作流里值为模型文件名的输入（UNet、CLIP、VAE、LoRA、Checkpoint 等）可以在生成节点的设置里直接切换，不用回 ComfyUI 改工作流。粘贴或更换工作流、在 ComfyUI 里安装了新模型之后，在「设置 → 媒体模型」里点本供应商的「获取模型」，下拉选项会按这台 ComfyUI 当前安装的文件刷新。LoRA 可以不选，也可以选多个：标准的 LoRA 加载节点（LoraLoader、LoraLoaderModelOnly）不选时会从工作流里跳过（工作流里把它的文件名留空，表示默认不用），多选时按所选顺序串联，强度都用工作流里这个节点的值；Pixaroma 的 LoRAs 节点按所选改写列表，原来就在列表里的保留各自强度，新选的强度为 1。采样器、步数等其他参数仍以工作流为准。\n\n### 全局提示词（图片工作流）\n配置里的「图片全局正面提示词」「图片全局负面提示词」会自动带到每一次图片工作流出图：正面的放在本次提示词前面，负面的放在节点里填的负面提示词前面。只作用于图片工作流，不影响图生图和视频。\n\n### Qwen-Image-Edit 2511 图生图（内置）\n模型「Qwen-Image-Edit 2511 图生图」使用内置工作流，不用粘贴：Lightning 4 步 LoRA 固定开启，不开放模型文件和 LoRA 切换。需要 ComfyUI 里有 `qwen_image_edit_2511_fp8mixed.safetensors`、`qwen_2.5_vl_7b_fp8_scaled.safetensors`、`qwen_image_vae.safetensors` 和 `Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`。\n- 需要 1 到 3 张参考图（@ 角色、场景或要修改的原图），提示词里 @ 的参考图会写成「图1」「图2」「图3」。\n- 出图尺寸跟随第一张参考图（缩放到约 100 万像素），节点里的比例和尺寸不生效。加气泡、改局部时把原图放在第一张；要出新的单页，就把同比例的图放在第一张。\n- 会自动追加一句「参考图中已有的文字保持原样」，避免已有文字被擦掉；要改字时在提示词里明确写出。\n\n### SeedVR2 两倍超分（内置）\n模型「SeedVR2 两倍超分」使用内置工作流，不用粘贴：连接 1 张图片，输出短边和长边都是原图的两倍，比例不变（如 832×1248 → 1664×2496）。提示词不起作用，节点里的比例和尺寸也不生效；种子固定，同一张图每次放大的结果相同。适合作为出图的最后一步，放大 Qwen 图生图约 100 万像素的成品；放在图生图之前没有意义，图生图会把尺寸缩回 100 万像素。在 32 GB 显存的显卡上，放大一张 832×1248 的图约 25 秒。\n\n### 注意\n- 工作流没有写宽高、帧数占位符时，界面上选的尺寸、比例、分辨率和时长不会生效，以工作流里的固定值为准。\n- 结果只读取保存节点（如 SaveImage、视频合成节点）写到 output 目录的文件；有多个保存节点时可填写「输出节点 ID」只取其中一个。\n- 地址是 Toonflow 服务端能访问的地址；Toonflow 运行在 Docker 或另一台机器时不能填 127.0.0.1。\n- 在 Toonflow 中停止等待不会停止 ComfyUI 中已提交的任务。\n\n### 和本地 LM Studio 共用显卡\n- 「生成时临时卸载 LM Studio 模型」：提交前等 LM Studio 连续 3 秒没有进行中的请求，记下已加载的模型和上下文长度后执行 `lms unload --all`；生成结束后按原来的上下文长度加载回来。最多等 5 分钟，仍在使用就不卸载。生成期间和 AI 助手对话会让 LM Studio 按默认设置提前加载模型，生成结束后会换回原设置。需要桌面版 Toonflow，安装时会提示本供应商包含命令行调用。\n- 「生成后把 ComfyUI 模型移出显存」：任务结束后让 ComfyUI 把模型移到内存缓存，给语言模型腾出显存；下次生成从内存装回。\n\n### 和本地 Strata 共用显卡\n- 「生成前停掉 Strata」：提交前查 Strata 配置档的状态，在运行就执行 `strata runtime stop`，释放它占的显存和内存（约 20 GB 显存、55 GB 内存）。只停不重启：Strata 不会按请求自动加载，回到写作阶段时在 Strata 桌面程序里点启动（约 1 分钟）。\n- 让 AI 助手生成前，先把对话模型切到 LM Studio 的模型（最好开新对话）。如果对话模型就是 Strata，它在生成时被停掉，助手拿到结果后无法接着回复，但画面照样会生成出来。",
   rules: [
     {
       type: "input", field: "baseUrl", title: "ComfyUI 地址", value: "http://127.0.0.1:8188",
@@ -786,6 +805,21 @@ export default {
       ]
     },
     {
+      "id": "comfyuiUpscale",
+      "label": "SeedVR2 两倍超分（本地 ComfyUI）",
+      "type": "image",
+      "rules": [],
+      "imageSizes": [
+        "原图两倍"
+      ],
+      "imageRatios": [
+        "1:1"
+      ],
+      "mode": [
+        "singleImage"
+      ]
+    },
+    {
       "id": "comfyuiVideo",
       "label": "MiniMax H3 参考生视频（本地 ComfyUI）",
       "type": "video",
@@ -853,8 +887,8 @@ export default {
     const kinds = (["image", "video"] as const).filter(kind => kind === "image" || String(this.config.videoWorkflow ?? "").trim());
     const info: unknown = await (await send(this, "/object_info", { signal: this.signal }, "读取 ComfyUI 节点定义")).json();
     if (!isRecord(info)) throw new Error("ComfyUI 返回的节点定义无效");
-    // 返回的类型会整体替换，所以带上内置的图生图模型。图生图按原工作流固定参数，只刷新种子表单，不开放模型文件和 LoRA。
-    return [{ id: "comfyuiEdit", rules: editRules }, ...kinds.map(kind => ({
+    // 返回的类型会整体替换，所以带上内置的图生图和超分模型。图生图按原工作流固定参数，只刷新种子表单，不开放模型文件和 LoRA；超分没有可调参数。
+    return [{ id: "comfyuiEdit", rules: editRules }, { id: "comfyuiUpscale", rules: [] }, ...kinds.map(kind => ({
       id: kind === "image" ? "comfyuiImage" : "comfyuiVideo",
       rules: [...fixedRules, ...modelFields(parseWorkflow(workflowSource(this.config, kind), kind)).flatMap(item => {
         // 列表式加载器自身没有下拉，LoRA 文件列表取自标准加载节点。
@@ -871,7 +905,7 @@ export default {
   },
   async generateImage(this: Context, request: ImageRequest): Promise<MediaAsset[]> {
     this.signal?.throwIfAborted();
-    if (request.model !== "comfyuiImage" && request.model !== "comfyuiEdit") throw new Error(`未知模型：${request.model}`);
+    if (!["comfyuiImage", "comfyuiEdit", "comfyuiUpscale"].includes(request.model)) throw new Error(`未知模型：${request.model}`);
     if (request.mask || (request.n ?? 1) !== 1 || request.quality !== undefined || request.outputFormat !== undefined) {
       throw new Error("ComfyUI 适配器不支持遮罩、多张生成、画质或输出格式参数");
     }
@@ -880,6 +914,11 @@ export default {
       if (!images.length || images.length > 3) throw new Error("Qwen-Image-Edit 需要 1 到 3 张参考图，出图尺寸跟随第一张");
       // 尺寸跟随第一张参考图，忽略节点里选的比例和尺寸。
       return run(this, "edit", request, {}, images);
+    }
+    if (request.model === "comfyuiUpscale") {
+      if (request.images?.length !== 1) throw new Error("SeedVR2 超分需要连接 1 张要放大的图片");
+      // 输出尺寸是这张图的两倍，忽略节点里选的比例和尺寸。
+      return run(this, "upscale", request, {}, request.images);
     }
     const base = ({ "1K": 1024, "2K": 2048 } as Record<string, number>)[request.size ?? "1K"];
     if (!base) throw new Error(`不支持的尺寸：${request.size}`);
@@ -919,7 +958,8 @@ export default {
     if (!isRecord(data) || typeof data.promptId !== "string" || !data.promptId || (data.mediaType !== "image" && data.mediaType !== "video")) {
       throw new Error("任务恢复数据无效");
     }
-    const task: TaskData = { promptId: data.promptId, mediaType: data.mediaType, ...(data.kind === "edit" ? { kind: "edit" as const } : {}) };
+    const kind = data.kind === "edit" || data.kind === "upscale" ? data.kind : undefined;
+    const task: TaskData = { promptId: data.promptId, mediaType: data.mediaType, ...(kind ? { kind } : {}) };
     return guarded(this, signal => waitAndRelease(this, task, signal));
   },
 };
