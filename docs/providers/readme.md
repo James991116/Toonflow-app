@@ -282,7 +282,7 @@ Toonflow 会把提示词里 @ 的第 N 个参考素材写成 `{{ref N}}`。「�
 仓库的 `packages/skills/` 里有两个配合这个供应商的技能，随桌面版构建成为内置技能：
 
 - [comfyuiLocal](../../packages/skills/comfyuiLocal/SKILL.md)：告诉 AI 助手这三个模型各自的能力范围和提示词写法。其中文生图和视频两节是按 MOSS-Image、MiniMax H3 写的，你接入别的模型时按自己的模型改写这两节。
-- [comic](../../packages/skills/comic/SKILL.md)：单页漫画工作流。跟助手说“我想做一本漫画”，它会按“对齐需求 → 锁定画风 → 角色定妆图 → 分页脚本 → 逐页出图 → 加对话气泡”带着你做：文生图模型画草稿和定妆图，Qwen-Image-Edit 把草稿里的人换成定妆角色并加气泡，角色跨页保持一致。它依赖 `comfyuiImage` 和 `comfyuiEdit` 两个模型。
+- [comic](../../packages/skills/comic/SKILL.md)：单页漫画工作流。跟助手说“我想做一本漫画”，它会按“对齐需求 → 锁定画风 → 角色定妆图 → 分页脚本 → 逐页出图 → 两倍超分 → 加对话气泡”带着你做：角色有自己的 LoRA 时 Moss 直接出页，没有时 Qwen-Image-Edit 把草稿里的人换成定妆角色；气泡用「漫画气泡」节点按原话绘制。用到的全部模型、参数和复现步骤见[单页漫画工作流文档](../comic/readme.md)。
 
 ## 和本地语言模型共用显卡（可选）
 
