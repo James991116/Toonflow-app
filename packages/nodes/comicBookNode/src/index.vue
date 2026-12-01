@@ -11,14 +11,27 @@
       <span v-else-if="pages.length && !pages[current]" class="missingMark"><icon-photo-off :size="36" stroke="1.25" />未出图</span>
       <icon-book v-else class="emptyIcon" :size="48" stroke="1.25" role="img" aria-label="暂无漫画页" />
       <template v-if="pages.length > 1">
-        <el-button class="pageButton prevButton nodrag nopan" :icon="IconChevronLeft" circle :disabled="current === 0" title="上一页" aria-label="上一页" @dblclick.stop @click.stop="current--" />
-        <el-button class="pageButton nextButton nodrag nopan" :icon="IconChevronRight" circle :disabled="current >= pages.length - 1" title="下一页" aria-label="下一页" @dblclick.stop @click.stop="current++" />
+        <el-button class="pageButton prevButton nodrag nopan" :icon="IconChevronLeft" circle :disabled="!canFlip('left')" :title="sideLabel('left')" :aria-label="sideLabel('left')" @dblclick.stop @click.stop="flipPage('left')" />
+        <el-button class="pageButton nextButton nodrag nopan" :icon="IconChevronRight" circle :disabled="!canFlip('right')" :title="sideLabel('right')" :aria-label="sideLabel('right')" @dblclick.stop @click.stop="flipPage('right')" />
       </template>
     </div>
     <template #bottom>
       <el-card class="pageCard" shadow="never" :bodyStyle="{ padding: '8px' }">
         <el-button :icon="IconLayoutGrid" :disabled="!pages.length" @click="overviewVisible = true">总览</el-button>
         <el-button :icon="IconBook2" :disabled="!pages.some(Boolean)" @click="readerVisible = true">阅读</el-button>
+        <el-popover trigger="click" placement="bottom" :width="240">
+          <template #reference>
+            <el-button :icon="IconAdjustments">设置</el-button>
+          </template>
+          <div class="readingSettings nodrag nopan nowheel">
+            <el-radio-group v-model="readingDirection" size="small" aria-label="阅读方向">
+              <el-radio-button value="ltr">从左往右</el-radio-button>
+              <el-radio-button value="rtl">从右往左</el-radio-button>
+            </el-radio-group>
+            <el-switch v-model="spread" activeText="双页跨页" />
+            <el-switch v-model="coverAlone" :disabled="!spread" activeText="首页单独显示" />
+          </div>
+        </el-popover>
         <el-button type="primary" :icon="IconFolderShare" :loading="exporting" :disabled="!pages.length" @click="exportFromButton">导出</el-button>
       </el-card>
     </template>
@@ -27,6 +40,7 @@
     <vue-draggable
       v-model="refList"
       class="overviewGrid nodrag nopan nowheel"
+      :class="{ rtl }"
       aria-label="漫画页总览，拖动调整页序"
       :animation="180"
       ghostClass="overviewGhost"
@@ -45,8 +59,8 @@
         aria-keyshortcuts="Enter Alt+ArrowLeft Alt+ArrowRight"
         @click="openPage(index)"
         @keydown.enter.prevent="openPage(index)"
-        @keydown.alt.left.stop.prevent="movePage(index, index - 1)"
-        @keydown.alt.right.stop.prevent="movePage(index, index + 1)">
+        @keydown.alt.left.stop.prevent="movePage(index, index + (rtl ? 1 : -1))"
+        @keydown.alt.right.stop.prevent="movePage(index, index + (rtl ? -1 : 1))">
         <div class="pageThumb">
           <img v-if="pageUrl(index)" :src="pageUrl(index)" alt="" draggable="false" />
           <span v-else-if="!pages[index]" class="missingMark"><icon-photo-off :size="28" />未出图</span>
@@ -58,23 +72,34 @@
       </div>
     </vue-draggable>
   </el-dialog>
+  <spreadReader
+    v-if="readerVisible && pages.length && spread"
+    v-model:index="spreadIndex"
+    :spreads="spreads"
+    :rtl="rtl"
+    :total="pages.length"
+    @close="readerVisible = false" />
+  <!-- 从右往左时倒序传入，查看器的左键（上一张）对应下一页。 -->
   <el-image-viewer
-    v-if="readerVisible && pages.length"
-    :urlList="readerUrls"
-    :initialIndex="current"
+    v-else-if="readerVisible && pages.length"
+    :urlList="rtl ? [...readerUrls].reverse() : readerUrls"
+    :initialIndex="rtl ? pages.length - 1 - current : current"
     :infinite="false"
     showProgress
     teleported
-    @switch="current = $event"
-    @close="readerVisible = false" />
+    @switch="current = rtl ? pages.length - 1 - $event : $event"
+    @close="readerVisible = false">
+    <template #progress="{ activeIndex, total }">{{ rtl ? total - activeIndex : activeIndex + 1 }} / {{ total }}</template>
+  </el-image-viewer>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, reactive, ref, watch } from "vue";
 import { useVueFlow } from "@vue-flow/core";
-import { ElButton, ElCard, ElDialog, ElImageViewer, ElMessage } from "element-plus";
-import { IconBook, IconBook2, IconChevronLeft, IconChevronRight, IconFolderShare, IconLayoutGrid, IconPhotoOff } from "@tabler/icons-vue";
+import { ElButton, ElCard, ElDialog, ElImageViewer, ElMessage, ElPopover, ElRadioButton, ElRadioGroup, ElSwitch } from "element-plus";
+import { IconAdjustments, IconBook, IconBook2, IconChevronLeft, IconChevronRight, IconFolderShare, IconLayoutGrid, IconPhotoOff } from "@tabler/icons-vue";
 import { VueDraggable } from "vue-draggable-plus";
+import spreadReader from "./components/spreadReader.vue";
 import { nodeSkeleton, nodeTools, useNode, z, type NodeData, type NodeHandle, type NodeMediaValue } from "@toonflow/nodes-scaffold/runtime";
 import { showNodeError } from "@toonflow/node-shared/showNodeError";
 import { useNodeReferences } from "@toonflow/node-shared/useNodeReferences";
@@ -88,11 +113,25 @@ const { node, nodeProps, nodeEvent, files, previewReady, updateNodeInternals } =
 const { findNode } = useVueFlow();
 // 连线顺序即页码；拖动排序写入 referenceOrder，随画布保存。
 const { refList } = useNodeReferences("pages");
-const bookData = computed(() => node.data as NodeData & { currentPage?: number });
-// 当前页随画布保存，重新打开画布时停在上次看到的页。
+const bookData = computed(() => node.data as NodeData & { currentPage?: number; readingDirection?: "ltr" | "rtl"; spread?: boolean; coverAlone?: boolean });
+// 当前页与阅读设置随画布保存，重新打开画布时保持不变。
 const current = computed({
   get: () => Math.min(bookData.value.currentPage ?? 0, Math.max(0, pages.value.length - 1)),
   set: (value: number) => { bookData.value.currentPage = value; },
+});
+const readingDirection = computed({
+  get: () => bookData.value.readingDirection ?? "ltr",
+  set: (value: "ltr" | "rtl") => { bookData.value.readingDirection = value; },
+});
+const rtl = computed(() => readingDirection.value === "rtl");
+const spread = computed({
+  get: () => bookData.value.spread ?? false,
+  set: (value: boolean) => { bookData.value.spread = value; },
+});
+// 首页单独显示时按实体书排版：第 1 页单独，之后 2–3、4–5 成对。
+const coverAlone = computed({
+  get: () => bookData.value.coverAlone ?? true,
+  set: (value: boolean) => { bookData.value.coverAlone = value; },
 });
 const readerVisible = ref(false);
 const overviewVisible = ref(false);
@@ -108,10 +147,24 @@ const currentUrl = computed(() => {
 });
 // 缺图页在阅读器里显示占位图，翻到这一页时阅读器不关闭。
 const readerUrls = computed(() => pages.value.map((page, index) => page ? pageUrls.get(page.url) ?? "" : missingPageImage(index + 1)));
+const spreads = computed(() => {
+  const items = readerUrls.value.map((url, index) => ({ page: index + 1, url }));
+  const start = coverAlone.value && items.length ? 1 : 0;
+  const result = start ? [items.slice(0, 1)] : [];
+  for (let index = start; index < items.length; index += 2) result.push(items.slice(index, index + 2));
+  return result;
+});
+const spreadIndex = computed({
+  get: () => Math.max(0, spreads.value.findIndex(items => items.some(item => item.page === current.value + 1))),
+  set: (value: number) => { current.value = (spreads.value[value]?.[0]?.page ?? 1) - 1; },
+});
 
-// ACT: 平时只持有当前页前后各两页的图片地址；打开总览时读取全部页面，关闭后释放。页数上百时总览会一次读入全部原图，届时改为按可见区域加载。
-watch(() => overviewVisible.value ? pages.value
-  : previewReady.value ? pages.value.slice(Math.max(0, current.value - 2), current.value + 3) : [], window => {
+// ACT: 平时只持有当前页前后几页的图片地址（双页时多留一对）；打开总览时读取全部页面，关闭后释放。页数上百时总览会一次读入全部原图，届时改为按可见区域加载。
+watch(() => {
+  const radius = spread.value ? 5 : 2;
+  return overviewVisible.value ? pages.value
+    : previewReady.value ? pages.value.slice(Math.max(0, current.value - radius), current.value + radius + 1) : [];
+}, window => {
   const media = window.filter((page): page is NodeMediaValue => !!page);
   const keep = new Set(media.map(page => page.url));
   for (const [path, held] of heldUrls) {
@@ -180,6 +233,24 @@ function listPages() {
 function missingPageImage(page: number) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600"><rect width="400" height="600" fill="#2b2b2b"/><text x="200" y="300" fill="#f56c6c" font-size="28" text-anchor="middle" font-family="sans-serif">第 ${page} 页 未出图</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+// 从右往左时左侧按钮是下一页。
+function pageStep(side: "left" | "right") {
+  return (side === "right") !== rtl.value ? 1 : -1;
+}
+
+function canFlip(side: "left" | "right") {
+  const target = current.value + pageStep(side);
+  return target >= 0 && target < pages.value.length;
+}
+
+function sideLabel(side: "left" | "right") {
+  return pageStep(side) > 0 ? "下一页" : "上一页";
+}
+
+function flipPage(side: "left" | "right") {
+  if (canFlip(side)) current.value += pageStep(side);
 }
 
 function sourceLabel(source: string) {
@@ -334,7 +405,15 @@ function folderName() {
   .el-button { margin: 0; }
 }
 
+.readingSettings {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}
+
 .overviewGrid {
+  &.rtl { direction: rtl; }
+
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 16px;
@@ -343,6 +422,7 @@ function folderName() {
   padding: 4px;
 
   .overviewPage {
+    direction: ltr;
     display: flex;
     flex-direction: column;
     gap: 6px;
