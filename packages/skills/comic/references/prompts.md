@@ -71,10 +71,10 @@ masterpiece, best quality, very aesthetic, painterly, oil painting \(medium\), i
 [全局提示词的正面里与人无关的部分：线条、明暗、网点、色调、质感，按 `comfyuiLocal` 技能画场景板的规则去掉描写人物的句子]
 ```
 
-标签格式时顺序反过来，画风标签放最前面，负面加 `photo, realistic`：
+标签格式时顺序反过来，画风标签放最前面。`[背景类型]` 和负面按锁定的画风定：动画、插画、漫画类写 `anime background, illustration`，负面加 `photo, realistic`；写实画风不写这两项，需要时把 `photo, realistic` 写进正面。
 
 ```text
-[全局提示词正面：质量词和画风标签], anime background, illustration, [场景标签：场景表里这个场景的标签], no humans, scenery, [中文：场景表里的描述，加上人物站位留空、景别机位，“画出来的动画背景，不是照片”，“空无一人的场景”]
+[全局提示词正面：质量词和画风标签], [背景类型], [场景标签：场景表里这个场景的标签], no humans, scenery, [中文：场景表里的描述，加上人物站位留空、景别机位，“空无一人的场景”；动画类画风再写“画出来的动画背景，不是照片”]
 ```
 
 - 实测（标签格式、赛璐璐画风）：场景标签放在画风标签前面时整张变成写实照片；按上面的顺序重画后是动画背景，也没有出现人物。
