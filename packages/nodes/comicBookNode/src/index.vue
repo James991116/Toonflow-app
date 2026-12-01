@@ -4,10 +4,11 @@
     :titleDetail="pages.length ? `${current + 1} / ${pages.length}` : ''"
     :processing="exporting"
     v-model:bottomVisible="node.selected"
-    :bottomWidth="560"
+    bottomWidth="max-content"
     :mediaAspect="currentUrl ? pageAspect : 0">
     <div class="bookPage nopan">
       <img v-if="currentUrl" :src="currentUrl" :alt="`第 ${current + 1} 页`" draggable="false" @load="resizePage" @error="showNodeError('无法预览该页图片', '漫画页预览失败')" />
+      <span v-else-if="pages.length && !pages[current]" class="missingMark"><icon-photo-off :size="36" stroke="1.25" />未出图</span>
       <icon-book v-else class="emptyIcon" :size="48" stroke="1.25" role="img" aria-label="暂无漫画页" />
       <template v-if="pages.length > 1">
         <el-button class="pageButton prevButton nodrag nopan" :icon="IconChevronLeft" circle :disabled="current === 0" title="上一页" aria-label="上一页" @dblclick.stop @click.stop="current--" />
@@ -15,17 +16,50 @@
       </template>
     </div>
     <template #bottom>
-      <el-card class="pageCard" shadow="never" :bodyStyle="{ padding: '12px 14px' }">
-        <referenceItem v-if="pages.length" v-model="refList" @remove="removeReference" />
-        <div class="pageFooter">
-          <el-button :icon="IconBook2" :disabled="!currentUrl" @click="readerVisible = true">阅读</el-button>
-          <el-button type="primary" :icon="IconFolderShare" :loading="exporting" :disabled="!pages.length" @click="exportFromButton">导出</el-button>
-        </div>
+      <el-card class="pageCard" shadow="never" :bodyStyle="{ padding: '8px' }">
+        <el-button :icon="IconLayoutGrid" :disabled="!pages.length" @click="overviewVisible = true">总览</el-button>
+        <el-button :icon="IconBook2" :disabled="!pages.some(Boolean)" @click="readerVisible = true">阅读</el-button>
+        <el-button type="primary" :icon="IconFolderShare" :loading="exporting" :disabled="!pages.length" @click="exportFromButton">导出</el-button>
       </el-card>
     </template>
   </nodeSkeleton>
+  <el-dialog v-model="overviewVisible" :title="`${nodeProps.label} · 共 ${pages.length} 页`" width="min(1200px, calc(100vw - 32px))" alignCenter appendToBody>
+    <vue-draggable
+      v-model="refList"
+      class="overviewGrid nodrag nopan nowheel"
+      aria-label="漫画页总览，拖动调整页序"
+      :animation="180"
+      ghostClass="overviewGhost"
+      @pointerdown.stop
+      @mousedown.stop
+      @dblclick.stop>
+      <div
+        v-for="(item, index) in refList"
+        :key="`${item.source}\n${item.sourceHandle}`"
+        class="overviewPage"
+        :class="{ missing: !pages[index], current: index === current }"
+        role="button"
+        tabindex="0"
+        :title="`第 ${index + 1} 页：${sourceLabel(item.source)}`"
+        :aria-label="`第 ${index + 1} 页：${sourceLabel(item.source)}${pages[index] ? '' : '，未出图'}`"
+        aria-keyshortcuts="Enter Alt+ArrowLeft Alt+ArrowRight"
+        @click="openPage(index)"
+        @keydown.enter.prevent="openPage(index)"
+        @keydown.alt.left.stop.prevent="movePage(index, index - 1)"
+        @keydown.alt.right.stop.prevent="movePage(index, index + 1)">
+        <div class="pageThumb">
+          <img v-if="pageUrl(index)" :src="pageUrl(index)" alt="" draggable="false" />
+          <span v-else-if="!pages[index]" class="missingMark"><icon-photo-off :size="28" />未出图</span>
+        </div>
+        <div class="pageInfo">
+          <span class="pageNumber">{{ index + 1 }}</span>
+          <span class="pageLabel">{{ sourceLabel(item.source) }}</span>
+        </div>
+      </div>
+    </vue-draggable>
+  </el-dialog>
   <el-image-viewer
-    v-if="readerVisible && currentUrl"
+    v-if="readerVisible && pages.length"
     :urlList="readerUrls"
     :initialIndex="current"
     :infinite="false"
@@ -38,10 +72,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, reactive, ref, watch } from "vue";
 import { useVueFlow } from "@vue-flow/core";
-import { ElButton, ElCard, ElImageViewer, ElMessage } from "element-plus";
-import { IconBook, IconBook2, IconChevronLeft, IconChevronRight, IconFolderShare } from "@tabler/icons-vue";
+import { ElButton, ElCard, ElDialog, ElImageViewer, ElMessage } from "element-plus";
+import { IconBook, IconBook2, IconChevronLeft, IconChevronRight, IconFolderShare, IconLayoutGrid, IconPhotoOff } from "@tabler/icons-vue";
+import { VueDraggable } from "vue-draggable-plus";
 import { nodeSkeleton, nodeTools, useNode, z, type NodeData, type NodeHandle, type NodeMediaValue } from "@toonflow/nodes-scaffold/runtime";
-import referenceItem from "@toonflow/node-shared/referenceItem";
 import { showNodeError } from "@toonflow/node-shared/showNodeError";
 import { useNodeReferences } from "@toonflow/node-shared/useNodeReferences";
 
@@ -53,9 +87,15 @@ defineOptions({
 const { node, nodeProps, nodeEvent, files, previewReady, updateNodeInternals } = useNode({ label: "漫画书" });
 const { findNode } = useVueFlow();
 // 连线顺序即页码；拖动排序写入 referenceOrder，随画布保存。
-const { refList, removeReference } = useNodeReferences("pages");
-const current = ref(0);
+const { refList } = useNodeReferences("pages");
+const bookData = computed(() => node.data as NodeData & { currentPage?: number });
+// 当前页随画布保存，重新打开画布时停在上次看到的页。
+const current = computed({
+  get: () => Math.min(bookData.value.currentPage ?? 0, Math.max(0, pages.value.length - 1)),
+  set: (value: number) => { bookData.value.currentPage = value; },
+});
 const readerVisible = ref(false);
+const overviewVisible = ref(false);
 const exporting = ref(false);
 const pageAspect = ref(0);
 const pageUrls = reactive(new Map<string, string>());
@@ -66,14 +106,12 @@ const currentUrl = computed(() => {
   const page = pages.value[current.value];
   return page ? pageUrls.get(page.url) ?? "" : "";
 });
-const readerUrls = computed(() => pages.value.map(page => page ? pageUrls.get(page.url) ?? "" : ""));
+// 缺图页在阅读器里显示占位图，翻到这一页时阅读器不关闭。
+const readerUrls = computed(() => pages.value.map((page, index) => page ? pageUrls.get(page.url) ?? "" : missingPageImage(index + 1)));
 
-watch(() => pages.value.length, length => {
-  current.value = Math.min(current.value, Math.max(0, length - 1));
-});
-
-// ACT: 只持有当前页前后各两页的图片地址，几十页也不会一次读入全部图片；跳页较远时新页需要重新读取。
-watch(() => previewReady.value ? pages.value.slice(Math.max(0, current.value - 2), current.value + 3) : [], window => {
+// ACT: 平时只持有当前页前后各两页的图片地址；打开总览时读取全部页面，关闭后释放。页数上百时总览会一次读入全部原图，届时改为按可见区域加载。
+watch(() => overviewVisible.value ? pages.value
+  : previewReady.value ? pages.value.slice(Math.max(0, current.value - 2), current.value + 3) : [], window => {
   const media = window.filter((page): page is NodeMediaValue => !!page);
   const keep = new Set(media.map(page => page.url));
   for (const [path, held] of heldUrls) {
@@ -137,6 +175,36 @@ function listPages() {
     label: findNode<NodeData>(item.source)?.data.label ?? "",
     path: pages.value[index]?.url ?? "",
   }));
+}
+
+function missingPageImage(page: number) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600"><rect width="400" height="600" fill="#2b2b2b"/><text x="200" y="300" fill="#f56c6c" font-size="28" text-anchor="middle" font-family="sans-serif">第 ${page} 页 未出图</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function sourceLabel(source: string) {
+  return findNode<NodeData>(source)?.data.label?.trim() || source;
+}
+
+function pageUrl(index: number) {
+  const page = pages.value[index];
+  return page ? pageUrls.get(page.url) ?? "" : "";
+}
+
+function openPage(index: number) {
+  current.value = index;
+  if (!pages.value[index]) return;
+  overviewVisible.value = false;
+  readerVisible.value = true;
+}
+
+function movePage(from: number, to: number) {
+  const items = [...refList.value];
+  const [item] = items.splice(from, 1);
+  if (!item || to < 0 || to > items.length) return;
+  items.splice(to, 0, item);
+  refList.value = items;
+  if (current.value === from) current.value = to;
 }
 
 function acquirePageUrl(page: NodeMediaValue) {
@@ -237,6 +305,14 @@ function folderName() {
 
   .emptyIcon { color: var(--el-text-color-placeholder); }
 
+  .missingMark {
+    display: grid;
+    justify-items: center;
+    gap: 4px;
+    color: var(--el-color-danger);
+    font-size: 12px;
+  }
+
   .pageButton {
     position: absolute;
     top: 50%;
@@ -250,13 +326,86 @@ function folderName() {
 }
 
 .pageCard {
-  .pageFooter {
+  :deep(.el-card__body) {
     display: flex;
-    justify-content: flex-end;
     gap: 8px;
-    margin-top: 10px;
-
-    .el-button { margin: 0; }
   }
+
+  .el-button { margin: 0; }
+}
+
+.overviewGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 16px;
+  max-height: calc(100vh - 160px);
+  overflow-y: auto;
+  padding: 4px;
+
+  .overviewPage {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px;
+    border: 1px solid var(--el-border-color);
+    border-radius: var(--el-border-radius-base);
+    cursor: pointer;
+
+    &:hover,
+    &:focus-visible { border-color: var(--el-color-primary); }
+    &:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
+    &.current { border-color: var(--el-color-primary); box-shadow: 0 0 0 1px var(--el-color-primary); }
+    &.missing { border-color: var(--el-color-danger); cursor: default; }
+
+    .pageThumb {
+      display: grid;
+      place-items: center;
+      aspect-ratio: 2 / 3;
+      overflow: hidden;
+      border-radius: var(--el-border-radius-small);
+      background: var(--el-fill-color-light);
+
+      img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+
+      .missingMark {
+        display: grid;
+        justify-items: center;
+        gap: 4px;
+        color: var(--el-color-danger);
+        font-size: 12px;
+      }
+    }
+
+    .pageInfo {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-size: 12px;
+
+      .pageNumber {
+        flex: none;
+        min-width: 22px;
+        padding: 0 4px;
+        border-radius: 4px;
+        background: var(--el-fill-color);
+        font-weight: 600;
+        text-align: center;
+      }
+
+      .pageLabel {
+        overflow: hidden;
+        color: var(--el-text-color-regular);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+  }
+
+  .overviewGhost { opacity: 0.4; }
 }
 </style>

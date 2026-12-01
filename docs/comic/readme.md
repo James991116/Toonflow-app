@@ -8,7 +8,7 @@
 
 | 组件 | 版本 / 说明 |
 | --- | --- |
-| Toonflow | 本仓库的桌面版；需要包含 `comfyuiLocal` 供应商 2.0.18 及以上、漫画气泡节点 `comicBubbleNode`、漫画书节点 `comicBookNode`，技能 `comic` 1.6.2、`comfyuiLocal`、`canvas` |
+| Toonflow | 本仓库的桌面版；需要包含 `comfyuiLocal` 供应商 2.0.18 及以上、漫画气泡节点 `comicBubbleNode`、漫画书节点 `comicBookNode`，技能 `comic` 1.6.3、`comfyuiLocal`、`canvas` |
 | ComfyUI | 0.46.4（本机实测版本），和 Toonflow 在同一台电脑上，默认地址 `http://127.0.0.1:8188` |
 | ComfyUI 自定义节点 | 只需要 [ComfyUI-SeedVR2_VideoUpscaler](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler)（实测 2.5.24），用于两倍超分；其余节点都是 ComfyUI 内置节点 |
 | 显卡 | 实测 RTX 5090 32 GB。Moss 1K 一张约 12 秒（首张含加载约 24 秒），Qwen 编辑约 24 秒，SeedVR2 放大约 20 到 25 秒 |
@@ -83,7 +83,7 @@ Agent 按 `comic` 技能一步步做，每一步先给用户看成果并确认�
 | 成稿 | 「P01·成稿」 | 图片生成 · Moss | 角色有 LoRA 时 Moss 一步出图；没有时先「P01·草稿」再用 Qwen 换人 |
 | 高清 | 「P01·高清」 | 图片生成 · SeedVR2 | 两倍超分，提示词写“两倍超分” |
 | 气泡 | 「P01·气泡」 | 漫画气泡节点 | Agent 用 `node:setBubbles` 写入；用户可在节点面板里改台词、形状、字体、横竖排，点画面放位置；黑白漫画打开「整页转黑白」 |
-| 装订 | 「书名」 | 漫画书节点 | 按页序连入每页成品，阅读、导出 P01、P02… |
+| 装订 | 「书名」 | 漫画书节点 | 按页序连入每页成品，总览、阅读、导出 P01、P02… |
 
 ### 标签格式提示词
 
