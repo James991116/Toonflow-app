@@ -20,6 +20,7 @@ type SessionUpdate = { sessionUpdate?: string; content?: { type?: string; text?:
 type CliProcess = {
   workspace: string;
   images: boolean;
+  maxImagesPerPrompt: number;
   /** 正在使用此进程的请求数。 */
   readonly active: number;
   updates: Map<string, (update: SessionUpdate) => void>;
@@ -50,6 +51,7 @@ const knownEntries = new Set(("plugin-manager timer llm deepseek-llm-api-extensi
   + "session-checkpoint-policy tool-result-pruner image-offload repeat-tool-reminder web web-search-deepseek web-deepseek-api web-fetch-http tools "
   + "tool-executor-native system-prompt agent-loop fs-sandbox llm-deepseek llm-deepseek-account acp-app-startup acp").split(" "));
 const idleTimeout = 10 * 60 * 1000;
+const defaultMaxImagesPerPrompt = 20;
 
 function fail(message: string, status = 400): never {
   throw Object.assign(new Error(message), { status });
@@ -74,9 +76,40 @@ function wireBody(context: Context): WireBody {
   };
 }
 
+function getPromptImages(messages: WireBody["messages"], limit: number) {
+  function images(content: WirePart[] | string): WirePart[] {
+    if (typeof content === "string") return [];
+    return content.flatMap(part => part.type === "tool_result" ? images(part.content ?? [])
+      : part.type === "image" && part.source?.type === "base64" && part.source.data ? [part] : []);
+  }
+
+  // ACT: Anthropic 格式把工具结果也放在 user 消息里；只有实际用户输入才开启新一轮。
+  const lastUser = messages.findLastIndex(message => message.role === "user"
+    && (typeof message.content === "string" || message.content.some(part => part.type !== "tool_result")));
+  const current = lastUser < 0 ? undefined : messages[lastUser];
+  const explicit = !current || typeof current.content === "string" ? [] : images(current.content.filter(part => part.type !== "tool_result"));
+  const selected = new Set(explicit.slice(0, limit));
+  const seen = new Set(explicit.slice(0, limit).map(part => part.source!.data));
+  const toolMessages = messages.slice(lastUser + 1).reverse();
+  if (current && typeof current.content !== "string") {
+    toolMessages.push({ ...current, content: current.content.filter(part => part.type === "tool_result") });
+  }
+  for (const message of toolMessages) {
+    for (const part of images(message.content).reverse()) {
+      if (selected.size >= limit) return selected;
+      const data = part.source!.data;
+      if (seen.has(data)) continue;
+      selected.add(part);
+      seen.add(data);
+    }
+  }
+  return selected;
+}
+
 // ACT: CLI 每次只接收一条用户输入，系统指令与历史对话按标签拼成一条；历史里的工具调用只是文字记录，新的调用仍走原生工具。
 // 标签名每次请求带随机后缀，工具结果或用户文本里出现的同名标签无法冒充系统指令或改写对话边界。
-function promptBlocks(body: WireBody, hasTools: boolean) {
+function promptBlocks(body: WireBody, hasTools: boolean, maxImages: number) {
+  const promptImages = getPromptImages(body.messages, maxImages);
   const blocks: PromptBlock[] = [];
   const suffix = randomUUID().slice(0, 8);
   const tag = (name: string) => `${name}-${suffix}`;
@@ -89,7 +122,8 @@ function promptBlocks(body: WireBody, hasTools: boolean) {
     for (const part of typeof content === "string" ? [{ type: "text", text: content }] : content) {
       if (part.type === "text") text(part.text ?? "");
       else if (part.type === "image" && part.source?.type === "base64" && part.source.data) {
-        blocks.push({ type: "image", mimeType: part.source.media_type ?? "image/png", data: part.source.data });
+        if (promptImages.has(part)) blocks.push({ type: "image", mimeType: part.source.media_type ?? "image/png", data: part.source.data });
+        else text("[图片已从本次请求省略；如有需要，可重新读取对应素材。]");
       } else if (part.type === "tool_use") {
         text(`\n<${tag("tool_call")} id="${part.id}" name="${toolPrefix}${part.name}">${JSON.stringify(part.input ?? {})}</${tag("tool_call")}>`);
       } else if (part.type === "tool_result") {
@@ -198,6 +232,9 @@ async function startProcess(key: string, provider: string, model: string, forget
   if (!Array.isArray(entries)) fail("无法读取 dsh 的配置，请确认 DeepSeek Harness 已正确安装");
   const unknownEntries = entries.filter(entry => entry?.disabled !== true && !knownEntries.has(entry?.id)).map(entry => String(entry?.id ?? entry?.name));
   if (unknownEntries.length) fail(t`dsh 配置中启用了 Toonflow 未核对的条目：${unknownEntries.join(", ")}。请在 dsh 配置中关闭它们后重试`);
+  const configuredMaxImages = entries.find(entry => entry?.id === "attachment-local" && entry.disabled !== true)?.config?.maxImagesPerMessage;
+  const maxImagesPerPrompt = typeof configuredMaxImages === "number" && Number.isSafeInteger(configuredMaxImages) && configuredMaxImages > 0
+    ? configuredMaxImages : defaultMaxImagesPerPrompt;
   const child = Bun.spawn([command, "acp", "--patch", patchPath], {
     cwd: workspace, env, stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true, detached: process.platform !== "win32",
   });
@@ -280,7 +317,7 @@ async function startProcess(key: string, provider: string, model: string, forget
     }
   })().catch(() => undefined).finally(stop);
   const cli: CliProcess = {
-    workspace, images: false, updates,
+    workspace, images: false, maxImagesPerPrompt, updates,
     get active() { return active; },
     request: (method, params) => new Promise((resolve, reject) => {
       if (closed) return reject(new Error("CLI 进程已退出"));
@@ -339,7 +376,7 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
       signal?.throwIfAborted();
       const tools = context.tools ?? [];
       const payload = wireBody(context);
-      const blocks = promptBlocks((await options?.onPayload?.(payload, model) ?? payload) as WireBody, tools.length > 0);
+      const body = (await options?.onPayload?.(payload, model) ?? payload) as WireBody;
       signal?.throwIfAborted();
       // 模型 ID 可写成“dsh 路由/模型”；省略路由时使用已登录的 DeepSeek 账号。
       const separator = model.id.indexOf("/");
@@ -350,6 +387,7 @@ export function streamCli(model: Model<Api>, context: Context, options?: SimpleS
       };
       cli = await acquire();
       signal?.throwIfAborted();
+      const blocks = promptBlocks(body, tools.length > 0, cli.maxImagesPerPrompt);
       if (!cli.images && blocks.some(block => block.type === "image")) fail("所选模型不支持图片输入，请选择支持视觉的模型");
       const toolCalls: { name: string; input: Record<string, unknown> }[] = [];
       let collect = () => {};
